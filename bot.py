@@ -16,8 +16,11 @@ except ImportError:  # jalur cadangan Facebook; bot tetap jalan tanpa ini
     yt_dlp = None
 from aiohttp import web
 from telethon import TelegramClient, events
+from telethon.errors import FloodWaitError
 from telethon.tl.types import DocumentAttributeVideo
 from pymediainfo import MediaInfo
+
+import vid_extract as ve
 
 # ==========================================
 # KONFIGURASI BOT (Environment Variables / Default)
@@ -704,7 +707,151 @@ def fetch_twitter_media_info(tweet_id):
         "items": items,
     }
 
+# ==========================================
+# HELPER WEB VIDEO (halaman post -> mp4/m3u8)
+# ==========================================
+# Hanya situs yang memang punya halaman post berisi video sendiri.
+# Tiap entri: pola URL + nama tampilan.
+WEB_VIDEO_SITES = (
+    (r'https?://(?:[a-zA-Z0-9_-]+\.)*sangetods\.net/\S+', "Sangetods"),
+)
 
+# Batas aman ukuran file untuk upload via bot token (MB).
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "1900"))
+
+# Satu job ekstraksi/unduh per chat supaya nggak rebutan FloodWait.
+_web_video_locks = {}
+
+
+def find_web_video_url(text):
+    """Cari URL halaman video (sangetods dkk) di dalam teks. Return (url, label) atau None."""
+    for pattern, label in WEB_VIDEO_SITES:
+        match = re.search(pattern, text)
+        if match:
+            return match.group(0).rstrip('.,)'), label
+    return None
+
+
+def _fmt_mb(num_bytes):
+    return f"{num_bytes / 1048576:.1f} MB"
+
+
+async def handle_web_video_message(event, status_msg, page_url, label):
+    """Ekstrak URL video dari halaman post, unduh, lalu kirim ke Telegram."""
+    chat_key = event.chat_id
+    lock = _web_video_locks.setdefault(chat_key, asyncio.Lock())
+    if lock.locked():
+        await status_msg.edit(
+            "⏳ **Masih ada proses yang jalan di chat ini.**\n"
+            "Tunggu sampai selesai dulu ya."
+        )
+        return
+
+    created_files = []
+    async with lock:
+        try:
+            await status_msg.edit(f"🔍 **Mencari video di halaman {label}...**")
+
+            session = await asyncio.to_thread(ve.build_session)
+            res = await asyncio.to_thread(ve.extract, session, page_url)
+
+            if not res["videos"]:
+                await status_msg.edit(ve.describe_failure(res))
+                return
+
+            best = ve.pick_best_video(res["videos"])
+            title = res["meta"].get("title")
+            if title:
+                title = html.unescape(re.sub(r'<[^>]+>', '', title)).strip()
+
+            await status_msg.edit(
+                f"✅ **Video ditemukan** ({len(res['videos'])} URL)\n"
+                + (f"📝 {title}\n" if title else "")
+                + "⬇ **Sedang mendownload...**"
+            )
+
+            ext = ".m3u8" if ve.is_hls_url(best) else ".mp4"
+            base_name = re.sub(r'[^\w\-]+', '_', (title or "video"))[:60] or "video"
+            video_path = os.path.join(TEMP_DIR, f"web_{event.id}_{base_name}{ext}")
+            created_files.append(video_path)
+
+            if ve.is_hls_url(best):
+                await status_msg.edit("⬇ **Mendownload stream HLS...**")
+                ok_path = await asyncio.to_thread(ve.download_hls, best, video_path)
+            else:
+                ok_path = await asyncio.to_thread(
+                    ve.download_media, session, best, video_path, 3
+                )
+
+            if not ok_path or not os.path.exists(video_path) or os.path.getsize(video_path) == 0:
+                await status_msg.edit(
+                    "❌ **Gagal mendownload video dari server.**\n"
+                    "URL-nya valid tapi CDN menolak/terputus. Coba lagi nanti."
+                )
+                return
+
+            size = os.path.getsize(video_path)
+            if size > MAX_UPLOAD_MB * 1048576:
+                await status_msg.edit(
+                    f"⚠️ **File terlalu besar** ({_fmt_mb(size)}).\n"
+                    f"Batas upload bot: {MAX_UPLOAD_MB} MB."
+                )
+                return
+
+            await status_msg.edit(f"⬆ **Mengunggah video ke Telegram** ({_fmt_mb(size)})...")
+
+            duration, width, height = await asyncio.to_thread(get_video_metadata, video_path)
+            thumb_path = await asyncio.to_thread(generate_thumbnail, video_path)
+            if thumb_path:
+                created_files.append(thumb_path)
+
+            attributes = []
+            if duration or width or height:
+                attributes.append(DocumentAttributeVideo(
+                    duration=duration,
+                    w=width,
+                    h=height,
+                    supports_streaming=True
+                ))
+
+            caption_lines = [f"🎬 **{label} Video**"]
+            if title:
+                caption_lines.append(f"📝 {title}")
+            if duration:
+                caption_lines.append(f"⏱ {duration} detik")
+            caption_lines.append(f"🔗 [Link Halaman]({page_url})")
+
+            await client.send_file(
+                event.chat_id,
+                file=video_path,
+                caption="\n".join(caption_lines),
+                thumb=thumb_path,
+                attributes=attributes,
+                reply_to=event.message.id
+            )
+            await status_msg.delete()
+
+        except FloodWaitError as e:
+            await asyncio.sleep(int(e.seconds))
+            try:
+                await status_msg.edit("⏳ **Kena limit Telegram**, coba kirim ulang link-nya.")
+            except Exception:
+                pass
+
+        except Exception as e:
+            print(f"Error handling web video: {e}")
+            try:
+                await status_msg.edit(f"❌ **Terjadi kesalahan:** {e}")
+            except Exception:
+                pass
+
+        finally:
+            for fpath in created_files:
+                if fpath and os.path.exists(fpath):
+                    try:
+                        os.remove(fpath)
+                    except Exception:
+                        pass
 
 # ==========================================
 # TELEGRAM BOT HANDLERS
@@ -713,9 +860,9 @@ def fetch_twitter_media_info(tweet_id):
 @client.on(events.NewMessage(pattern=r'^/(start|help)'))
 async def start_handler(event):
     welcome_text = (
-        "👋 **Selamat datang di TikTok, Facebook & X Downloader Bot!**\n\n"
-        "Kirimkan link TikTok, Facebook/Reels, atau X/Twitter ke sini, "
-        "dan saya akan mengunduh serta mengirimkannya tanpa watermark.\n\n"
+        "👋 **Selamat datang di TikTok, Facebook, X & Web Video Downloader Bot!**\n\n"
+        "Kirimkan link TikTok, Facebook/Reels, X/Twitter, atau halaman post video "
+        "(sangetods) ke sini, dan saya akan mengunduh serta mengirimkannya.\n\n"
         "📌 **Format yang didukung:**\n"
         "• `https://vt.tiktok.com/...`\n"
         "• `https://www.tiktok.com/@user/video/...`\n"
@@ -724,7 +871,8 @@ async def start_handler(event):
         "• `https://www.facebook.com/share/r/...`\n"
         "• `https://fb.watch/...`\n"
         "• `https://x.com/user/status/...`\n"
-        "• `https://twitter.com/user/status/...`\n\n"
+        "• `https://twitter.com/user/status/...`\n"
+        "• `https://sangetods.net/judul-post/`\n\n"
         "_Silakan tempel (paste) link-nya sekarang!_"
     )
     await event.reply(welcome_text)
@@ -1017,6 +1165,14 @@ async def handle_twitter_message(event, status_msg, tweet_url, tweet_id):
 async def message_handler(event):
     text = event.raw_text.strip()
     if text.startswith("/"):
+        return
+
+    # Halaman web berisi video (sangetods dkk)
+    web_hit = find_web_video_url(text)
+    if web_hit:
+        page_url, label = web_hit
+        status_msg = await event.reply(f"⏳ **Sedang memproses link {label}...**")
+        await handle_web_video_message(event, status_msg, page_url, label)
         return
 
     # Link X / Twitter
