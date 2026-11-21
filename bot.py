@@ -23,11 +23,24 @@ from pymediainfo import MediaInfo
 import vid_extract as ve
 
 # ==========================================
-# KONFIGURASI BOT (Environment Variables / Default)
+# KONFIGURASI BOT (WAJIB lewat Environment Variables)
 # ==========================================
-API_ID = int(os.getenv("API_ID", "REDACTED_API_ID"))
-API_HASH = os.getenv("API_HASH", "REDACTED_API_HASH")
-BOT_TOKEN = os.getenv("BOT_TOKEN", "REDACTED_BOT_TOKEN")
+# Sengaja TIDAK ada nilai default: kredensial tidak boleh ikut ke repo.
+# Set di Railway / .env / shell sebelum menjalankan bot.
+def _require_env(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise SystemExit(
+            f"[!] Environment variable {name} belum di-set.\n"
+            f"    Set dulu, contoh: export {name}=...\n"
+            f"    Di Railway: Project -> Variables -> tambah {name}."
+        )
+    return value
+
+
+API_ID = int(_require_env("API_ID"))
+API_HASH = _require_env("API_HASH")
+BOT_TOKEN = _require_env("BOT_TOKEN")
 PORT = int(os.getenv("PORT", "8000"))
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
