@@ -105,7 +105,8 @@ Tanpa cookie bot tetap jalan: foto biasanya cuma dapat yang pertama (via UA bot)
    - URL video di HTML bentuknya JSON-escaped (`https:\/\/...`), jadi harus lewat `_unescape_fb_url()`.
    - Pola yang dicari (urut prioritas): `"browser_native_hd_url"` → `"playable_url_quality_hd"` → `"browser_native_sd_url"` → `"playable_url"`.
    - Kalau pola ini berubah, sesuaikan `extract_facebook_video_urls()`.
-   - Log sukses: tidak ada (langsung download). Log gagal: `facebook page ditolak: status=... bytes=...` atau `facebook: halaman bertanda video tapi URL video nggak ketemu`.
+   - Kalau halaman browser penuh kena login wall, otomatis **retry pakai UA bot** (`TelegramBot (like TwitterBot)`) yang dapat halaman ringan berisi `og:image`/`og:video`.
+   - Log gagal: `facebook: kena login wall (status=... bytes=...)` atau `facebook: halaman bertanda video tapi URL video nggak ketemu`.
 2. **`fetch_facebook_media_info()`** (getmyfb.com) — sering balas **429 `captcha_required`** dari IP datacenter. Kalau markup `/process` berubah, sesuaikan `parse_getmyfb_html()`. Endpoint: `POST https://getmyfb.com/process` form `id=<url>&locale=en` + header `HX-Request: true`; sukses ditandai header `hx-trigger: resultsuccess`, gagal `resultfail`/`resultisprivate`. Log: `getmyfb gagal: status=... trigger=... body='...'`.
 3. **`download_facebook_via_ytdlp()`** — paling akhir. Masih andal untuk **reel**, tapi sering gagal untuk post video tipe-foto. Log: `yt-dlp gagal: ...`.
 
@@ -115,6 +116,17 @@ Tanpa cookie bot tetap jalan: foto biasanya cuma dapat yang pertama (via UA bot)
 - **Jangan asumsikan `/share/XXXX/` itu video** — bisa foto. Kalau bukan video, `_parse_facebook_photos()` yang jalan.
 - Link download `ssscdn.io` (jalur getmyfb) cuma valid sementara (token base64) — download harus langsung setelah scrape.
 - Unduh file dari `fbcdn`/`scontent` pakai UA Chrome + `Referer: https://www.facebook.com/` → 200 OK.
+
+### Facebook — jebakan login wall (penting!)
+
+Facebook membalas **HTTP 200** untuk halaman login, jadi status code saja tidak cukup. `signed_out_page()` yang menentukan:
+
+- Judul halaman login adalah **`Log in to Facebook`** (bukan "Log into Facebook").
+- Tag `<title>` bisa berada di **~67 KB** dalam dokumen — jangan batasi pencarian ke beberapa KB pertama.
+- **Jangan pakai ukuran body sebagai penanda validitas.** Halaman login bisa **400 KB**, sedangkan halaman ringan UA bot yang berisi `og:image` cuma **~1.7 KB**. Karena itu `_fb_get_page()` mengecek login wall **lebih dulu**, baru ukuran.
+- Halaman ringan UA bot tetap diterima kalau mengandung `og:image` / `og:video`.
+
+Kalau suatu saat foto/video Facebook tiba-tiba gagal padahal sebelumnya jalan, cek log `facebook: kena login wall` — biasanya IP server diblok atau cookie expired.
 
 ### Lain-lain
 

@@ -446,12 +446,24 @@ def _fb_get_page(url, headers, tries=2):
         try:
             res = session.get(url, timeout=30, allow_redirects=True)
             body = res.text
-            if res.status_code == 200 and len(body) >= 5000:
-                return body
             lowered = body[:200000].lower()
             if "isn't available" in lowered or "is not available" in lowered:
                 print("facebook: postingan nggak tersedia (privat / sudah dihapus)")
                 return None
+            # Cek login wall DULU: halaman login bisa 400 KB, jadi jangan lolos
+            # hanya karena ukurannya besar.
+            if signed_out_page(body):
+                hint = " — cookie mungkin expired, export ulang" if cookie_file else ""
+                print(f"facebook: kena login wall (status={res.status_code} "
+                      f"bytes={len(body)}){hint}")
+                return None
+            if res.status_code == 200:
+                if len(body) >= 5000:
+                    return body
+                # Halaman ringan (UA bot) cuma ~1-2 KB tapi berisi og:image/og:video
+                # yang justru data yang kita butuhkan — jangan dibuang.
+                if 'og:image' in body or 'og:video' in body:
+                    return body
             hint = ""
             if cookie_file and "log" in lowered[:2000]:
                 hint = " — cookie mungkin expired, export ulang"
@@ -522,9 +534,16 @@ def _photos_from_attachments(attachments):
 
 
 def signed_out_page(page):
-    """True kalau yang balik ternyata halaman login Facebook (cookie expired)."""
-    lowered = page[:300000].lower()
-    return 'log into facebook' in lowered and 'name="email"' in lowered
+    """True kalau yang balik ternyata halaman login Facebook (cookie expired / IP diblok)."""
+    head = page[:300000].lower()
+    if 'name="email"' in head and ('log in' in head or 'login' in head):
+        return True
+    # Halaman login Facebook judulnya "Log in to Facebook" (bukan "Log into Facebook").
+    # Tag <title> bisa muncul jauh di dalam dokumen (~67 KB), jadi jangan dibatasi window kecil.
+    title = re.search(r'<title[^>]*>(.*?)</title>', page, re.S | re.I)
+    if title and 'log in to facebook' in title.group(1).lower():
+        return True
+    return False
 
 
 def _parse_facebook_photos(page, url=None, limit=10):
@@ -627,16 +646,29 @@ def fetch_facebook_media_direct(url, limit=10):
       None kalau gagal
     """
     page = _fb_get_page(url, FACEBOOK_PAGE_HEADERS)
+    if page:
+        video = extract_facebook_video_urls(page)
+        if video:
+            return {"type": "video", "play": video["url"], "quality": video["quality"]}
+
+        if page_is_video_post(page):
+            print("facebook: halaman bertanda video tapi URL video nggak ketemu (mungkin perlu login)")
+            return None
+
+        photos = _parse_facebook_photos(page, url, limit)
+        if photos:
+            return {"type": "photo", "photos": photos}
+
+    # Halaman browser penuh diblok login wall, tapi UA bot biasanya dapat halaman
+    # ringan (~1-2 KB) yang masih menyimpan og:image / og:video postingan.
+    bot_headers = {**DEFAULT_HEADERS, "User-Agent": FACEBOOK_BOT_UA}
+    page = _fb_get_page(url, bot_headers)
     if not page:
         return None
 
     video = extract_facebook_video_urls(page)
     if video:
         return {"type": "video", "play": video["url"], "quality": video["quality"]}
-
-    if page_is_video_post(page):
-        print("facebook: halaman bertanda video tapi URL video nggak ketemu (mungkin perlu login)")
-        return None
 
     photos = _parse_facebook_photos(page, url, limit)
     if photos:
