@@ -275,9 +275,10 @@ def generate_thumbnail(video_path):
 # HELPER FACEBOOK / REELS (getmyfb.com)
 # ==========================================
 FACEBOOK_URL_PATTERN = r'https?://(?:[a-zA-Z0-9_-]+\.)*(?:facebook\.com|fb\.watch|fb\.me)/\S+'
-# Cuma url yang kelihatan video/reel — biar link profil/foto nggak bikin bot nyahut
+# Cuma url yang kelihatan postingan media — biar link profil murni nggak bikin bot nyahut
 FACEBOOK_MEDIA_HINTS = (
     '/reel/', '/reels/', '/share/', '/videos/', '/video.php', '/watch', '/v/',
+    '/posts/', '/permalink.php', '/story.php', '/photo.php', '/photos/',
     'fb.watch/', 'fb.me/',
 )
 GETMYFB_URL = "https://getmyfb.com/process"
@@ -456,7 +457,8 @@ def _fb_get_page(url, headers, tries=2):
                 hint = " — cookie mungkin expired, export ulang"
             print(f"facebook page ditolak: status={res.status_code} bytes={len(body)} "
                   f"(kemungkinan login wall / blokir IP){hint}")
-            if res.status_code in (404, 410):
+            if res.status_code in (400, 404, 410):
+                # 400 = Facebook menolak request ini; ulang biasanya hasilnya sama
                 return None
         except requests.RequestException as e:
             print(f"facebook page error (percobaan {attempt + 1}): {e}")
@@ -584,6 +586,62 @@ def fetch_facebook_photos(url, limit=10):
         print(f"facebook foto via UA bot: {len(photos)}")
 
     return photos
+
+
+def _unescape_fb_url(raw):
+    """Bersihkan URL yang di-escape JSON di dalam HTML Facebook."""
+    url = raw.replace('\\/', '/').replace('\\u0025', '%').replace('&amp;', '&')
+    return html.unescape(url)
+
+
+def extract_facebook_video_urls(page):
+    """Ambil URL video langsung (HD/SD) dari HTML halaman post Facebook."""
+    patterns = (
+        (r'"browser_native_hd_url":"([^"]+)"', "HD"),
+        (r'"playable_url_quality_hd":"([^"]+)"', "HD"),
+        (r'"browser_native_sd_url":"([^"]+)"', "SD"),
+        (r'"playable_url":"([^"]+)"', "SD"),
+    )
+    for pattern, quality in patterns:
+        match = re.search(pattern, page)
+        if not match:
+            continue
+        url = _unescape_fb_url(match.group(1))
+        if url.startswith("http"):
+            return {"url": url, "quality": quality}
+    return None
+
+
+def page_is_video_post(page):
+    """True kalau HTML halaman menandakan postingan video (bukan foto)."""
+    return ('"__typename":"Video"' in page or '"is_video":true' in page
+            or 'browser_native_hd_url' in page or 'playable_url' in page)
+
+
+def fetch_facebook_media_direct(url, limit=10):
+    """Scrape halaman post Facebook langsung (tanpa layanan pihak ketiga).
+
+    Return dict:
+      {"type": "video", "play": <url>, "quality": "HD"/"SD"}
+      {"type": "photo", "photos": [url, ...]}
+      None kalau gagal
+    """
+    page = _fb_get_page(url, FACEBOOK_PAGE_HEADERS)
+    if not page:
+        return None
+
+    video = extract_facebook_video_urls(page)
+    if video:
+        return {"type": "video", "play": video["url"], "quality": video["quality"]}
+
+    if page_is_video_post(page):
+        print("facebook: halaman bertanda video tapi URL video nggak ketemu (mungkin perlu login)")
+        return None
+
+    photos = _parse_facebook_photos(page, url, limit)
+    if photos:
+        return {"type": "photo", "photos": photos}
+    return None
 
 
 # ==========================================
@@ -882,6 +940,8 @@ async def start_handler(event):
         "• `https://www.tiktok.com/@user/photo/...`\n"
         "• `https://www.facebook.com/reel/...`\n"
         "• `https://www.facebook.com/share/r/...`\n"
+        "• `https://www.facebook.com/share/...`\n"
+        "• `https://www.facebook.com/.../posts/...`\n"
         "• `https://fb.watch/...`\n"
         "• `https://x.com/user/status/...`\n"
         "• `https://twitter.com/user/status/...`\n"
@@ -891,10 +951,11 @@ async def start_handler(event):
     await event.reply(welcome_text)
 
 
-async def send_facebook_photos(event, status_msg, fb_url, created_files):
+async def send_facebook_photos(event, status_msg, fb_url, created_files, photos=None):
     """Ambil + kirim foto postingan Facebook (single/carousel). True kalau terkirim."""
     await status_msg.edit("🖼 **Sedang memproses foto postingan...**")
-    photos = await asyncio.to_thread(fetch_facebook_photos, fb_url)
+    if not photos:
+        photos = await asyncio.to_thread(fetch_facebook_photos, fb_url)
     if not photos:
         return False
 
@@ -926,7 +987,7 @@ async def send_facebook_photos(event, status_msg, fb_url, created_files):
 
 
 async def handle_facebook_message(event, status_msg, fb_url):
-    """Download video Facebook/Reels: getmyfb.com dulu, yt-dlp kalau diblok."""
+    """Download media Facebook/Reels: scrape langsung dulu, lalu getmyfb & yt-dlp."""
     created_files = []
     quality = "HD"
     try:
@@ -934,33 +995,55 @@ async def handle_facebook_message(event, status_msg, fb_url):
         video_path = None
         photos_tried = False
 
-        data = await asyncio.to_thread(fetch_facebook_media_info, fb_url)
-
-        if data and data.get("error") == "private":
-            await status_msg.edit(
-                "🔒 **Video ini privat / tidak bisa diakses publik.**\n"
-                "Coba link dari postingan yang publik ya."
-            )
-            return
-
-        # Post foto: getmyfb nandain "Download Photo" -> kita scrape sendiri halamannya
-        if data and data.get("kind") == "photo":
-            photos_tried = True
-            if await send_facebook_photos(event, status_msg, fb_url, created_files):
-                return
-
-        # Jalur 1: video dari link langsung hasil scrape getmyfb.com
-        if data and data.get("play"):
-            quality = data.get("quality", "HD")
+        # Jalur 1: scrape halaman Facebook langsung (paling andal, tanpa pihak ketiga)
+        direct = await asyncio.to_thread(fetch_facebook_media_direct, fb_url)
+        if direct and direct.get("type") == "video" and direct.get("play"):
+            quality = direct.get("quality", "HD")
             await status_msg.edit(f"⬇ **Sedang mendownload video ({quality})...**")
             video_path = os.path.join(TEMP_DIR, f"fb_{media_id}_{event.id}.mp4")
             created_files.append(video_path)
-            ok = await asyncio.to_thread(download_binary, data["play"], video_path, "https://getmyfb.com/")
+            ok = await asyncio.to_thread(
+                download_binary, direct["play"], video_path, "https://www.facebook.com/"
+            )
             if not ok or not os.path.exists(video_path) or os.path.getsize(video_path) == 0:
-                print("Download dari link getmyfb gagal, pindah ke yt-dlp")
+                print("Download langsung dari facebook gagal, lanjut jalur cadangan")
                 video_path = None
 
-        # Jalur 2: yt-dlp, download langsung dari facebook.com
+        # Post foto hasil scrape langsung
+        if not video_path and direct and direct.get("type") == "photo":
+            photos_tried = True
+            if await send_facebook_photos(event, status_msg, fb_url, created_files,
+                                          direct.get("photos")):
+                return
+
+        # Jalur 2: getmyfb.com (sering kena captcha/rate limit, tapi tetap dicoba)
+        if not video_path:
+            data = await asyncio.to_thread(fetch_facebook_media_info, fb_url)
+
+            if data and data.get("error") == "private":
+                await status_msg.edit(
+                    "🔒 **Video ini privat / tidak bisa diakses publik.**\n"
+                    "Coba link dari postingan yang publik ya."
+                )
+                return
+
+            # Post foto: getmyfb nandain "Download Photo" -> kita scrape sendiri halamannya
+            if data and data.get("kind") == "photo":
+                photos_tried = True
+                if await send_facebook_photos(event, status_msg, fb_url, created_files):
+                    return
+
+            if data and data.get("play"):
+                quality = data.get("quality", "HD")
+                await status_msg.edit(f"⬇ **Sedang mendownload video ({quality})...**")
+                video_path = os.path.join(TEMP_DIR, f"fb_{media_id}_{event.id}.mp4")
+                created_files.append(video_path)
+                ok = await asyncio.to_thread(download_binary, data["play"], video_path, "https://getmyfb.com/")
+                if not ok or not os.path.exists(video_path) or os.path.getsize(video_path) == 0:
+                    print("Download dari link getmyfb gagal, pindah ke yt-dlp")
+                    video_path = None
+
+        # Jalur 3: yt-dlp, download langsung dari facebook.com
         if not video_path:
             await status_msg.edit("🔁 **Sumber pertama nggak bisa dipakai, coba jalur cadangan...**")
             result = await asyncio.to_thread(
@@ -971,8 +1054,8 @@ async def handle_facebook_message(event, status_msg, fb_url):
                 created_files.append(video_path)
                 quality = f"{height}p" if height else "HD"
 
-        # Post foto yang nggak ketebak getmyfb (misal link /share/p/...)
-        if not video_path and not photos_tried and re.search(r'/(?:share/p|photos?)/', fb_url):
+        # Post foto yang nggak ketebak jalur lain (misal link /share/p/...)
+        if not video_path and not photos_tried:
             if await send_facebook_photos(event, status_msg, fb_url, created_files):
                 return
 
