@@ -1,0 +1,213 @@
+# NOTES — catatan teknis & riwayat perbaikan
+
+Dokumen ini menyimpan detail teknis yang terlalu dalam untuk README: arsitektur,
+temuan API, jebakan header, dan log debug. **Tujuannya supaya kalau bot rusak lagi
+beberapa bulan kemudian, tidak perlu meneliti dari nol.**
+
+Terakhir diperbarui: **11 Desember 2026**
+
+---
+
+## 1. Arsitektur `bot.py`
+
+- Env wajib: `BOT_TOKEN`, `API_ID`, `API_HASH` — dibaca lewat `_require_env()` yang
+  memanggil `SystemExit` kalau kosong. **Tidak ada nilai default hardcoded.**
+- Env opsional: `PORT` (8000), `MAX_UPLOAD_MB` (1900), `FB_PROXY`,
+  `FB_COOKIE_FILE`, `FB_COOKIES_B64`.
+- `TEMP_DIR = downloads/bot_temp` — semua file temp dihapus di blok `finally`.
+- Health check: aiohttp di `0.0.0.0:PORT`, route `/` dan `/health`.
+- Client: `TelegramClient(BASE_DIR/bot_session, API_ID, API_HASH)` lalu
+  `client.start(bot_token=BOT_TOKEN)`.
+- `yt_dlp` di-import dalam `try/except ImportError` → bot tetap jalan tanpa yt-dlp.
+- Metadata video: `get_video_metadata()` (pymediainfo) + `generate_thumbnail()`
+  (ffmpeg, ambil frame di detik ke-2).
+
+### Alur per sumber
+
+| Sumber | Fungsi utama |
+|---|---|
+| TikTok | `resolve_tiktok_url` → `extract_media_id` → `get_data_ssstik` → fallback `get_data_musicaldown` |
+| Facebook | `handle_facebook_message` → 3 jalur berurutan (lihat §2) |
+| Facebook foto | `send_facebook_photos` → `fetch_facebook_photos` → `_parse_facebook_photos` |
+| X / Twitter | `fetch_twitter_media_info` → `_fetch_twitter_fx` → fallback `_fetch_twitter_vx` |
+| Web video | `find_web_video_url` → `vid_extract` (sangetods) |
+
+`message_handler` mencocokkan regex berurutan: **Twitter → Facebook → TikTok**.
+
+---
+
+## 2. Facebook — 3 jalur berurutan
+
+`handle_facebook_message()` mencoba berurutan, berhenti di jalur pertama yang berhasil:
+
+1. **`fetch_facebook_media_direct(url)`** — jalur utama (ditambahkan Des 2026).
+   Scrape HTML halaman post langsung, tanpa layanan pihak ketiga.
+2. **`fetch_facebook_media_info(url)`** — getmyfb.com `POST /process`.
+3. **`download_facebook_via_ytdlp(url, dir, base)`** — fallback terakhir.
+
+### Temuan terverifikasi (Des 2026)
+
+- `getmyfb.com` membalas **429 `captcha_required`** dari IP datacenter → jalur lama praktis mati.
+- `yt-dlp` masih OK untuk **reel** (`/share/r/...`), tapi gagal untuk post video tipe-foto.
+- **Jalur andal**: GET halaman post dengan `FACEBOOK_PAGE_HEADERS` — Chrome UA +
+  `Sec-Fetch-Dest/Mode/Site` + `Upgrade-Insecure-Requests`.
+  **Tanpa header `Sec-Fetch-*` → Facebook balas HTTP 400.**
+- URL video ada di HTML sebagai JSON-escaped (`https:\/\/...`), jadi wajib lewat
+  `_unescape_fb_url()`. Pola yang dicari, urut prioritas:
+  1. `"browser_native_hd_url"`
+  2. `"playable_url_quality_hd"`
+  3. `"browser_native_sd_url"`
+  4. `"playable_url"`
+- Tipe post dideteksi dari `"__typename":"Video"` vs `"__typename":"Photo"`.
+  `page_is_video_post()` juga mengecek `"is_video":true`.
+- **`/share/XXXX/` bisa berupa FOTO, bukan video** — jangan pernah diasumsikan video.
+- Unduh file dari `fbcdn`/`scontent` pakai UA Chrome + `Referer: https://www.facebook.com/` → 200 OK.
+- `_fb_get_page()`: GET homepage dulu (ambil cookie), lalu GET post; retry 2x;
+  status 400/404/410 → langsung `return None`.
+
+---
+
+## 3. Facebook — jebakan login wall (bug yang pernah terjadi)
+
+Kasus nyata: `https://www.facebook.com/share/1Fou8RNKWE/` gagal total.
+Ternyata ada **4 bug berlapis** di `_fb_get_page()` / `signed_out_page()`:
+
+| # | Bug | Akibat |
+|---|---|---|
+| 1 | Mencari string `'log into facebook'`, padahal judul asli **`Log in to Facebook`** | Login wall tidak terdeteksi |
+| 2 | Regex `<title>` dibatasi `page[:20000]`, padahal title ada di **~67 KB** | Deteksi title selalu gagal |
+| 3 | `len(body) >= 5000` dicek **sebelum** cek login wall | Halaman login 400 KB dianggap valid |
+| 4 | Halaman ringan UA bot (~1.7 KB) dibuang karena `< 5000` byte | `og:image` yang dibutuhkan ikut terbuang |
+
+Bug #4 yang paling fatal: UA bot **berhasil** mendapat halaman berisi `og:image`
+foto tersebut, tapi dibuang oleh filter ukuran.
+
+### Aturan yang harus dipegang
+
+> **Jangan pakai ukuran body sebagai penanda validitas halaman Facebook.**
+> Halaman login bisa **400 KB**, sedangkan halaman berguna bisa **1.7 KB**.
+
+- Facebook membalas **HTTP 200** untuk halaman login → status code saja tidak cukup.
+- `signed_out_page()` harus dicek **lebih dulu**, baru ukuran body.
+- Halaman ringan tetap diterima kalau mengandung `og:image` / `og:video`.
+- `fetch_facebook_media_direct()` punya **fallback UA bot** kalau halaman browser
+  penuh kena login wall.
+
+---
+
+## 4. X / Twitter — dua API berlapis
+
+`fetch_twitter_media_info()` mencoba dua penyedia:
+
+1. **`_fetch_twitter_fx()`** — `api.fxtwitter.com/status/<id>`. Jalur utama,
+   struktur JSON rapi (`media.all`).
+2. **`_fetch_twitter_vx()`** — `api.vxtwitter.com/status/<id>`. Fallback kalau
+   fxtwitter balas **404 `tombstone` / `unavailable`**.
+
+### Temuan terverifikasi (Des 2026)
+
+- fxtwitter membalas **404 `tombstone`** untuk **tweet baru** (baru beberapa jam)
+  atau tweet yang dibatasi — padahal tweet-nya ada dan valid.
+- vxtwitter **masih bisa** mengambil tweet tersebut.
+- **vxtwitter dilindungi Cloudflare dan MEMBLOKIR UA browser.** Hasil uji:
+
+  | User-Agent | Status |
+  |---|---|
+  | Chrome (`DEFAULT_HEADERS`) | ❌ **403** "Just a moment..." |
+  | `curl/8.5.0` | ✅ 200 |
+  | `python-requests` | ✅ 200 |
+  | tanpa UA | ✅ 200 |
+
+  Karena itu ada konstanta terpisah `VXTWITTER_HEADERS`.
+  **Jangan pakai `DEFAULT_HEADERS` untuk vxtwitter.**
+- Struktur JSON vxtwitter berbeda dari fxtwitter:
+
+  | fxtwitter | vxtwitter |
+  |---|---|
+  | `tweet.media.all[]` | `media_extended[]` |
+  | `type`: `video`/`gif`/`photo` | `type`: `video`/`gif`/`image` |
+  | `width`, `height` | `size{width,height}` |
+  | `duration` (detik) | `duration_millis` |
+  | `author.screen_name` | `user_screen_name` |
+  | `created_at` | `date` |
+
+- fxtwitter membalas **HTML** (bukan JSON) untuk ID tidak valid → langsung
+  dianggap `notfound`, tanpa retry (menghemat ~4 detik).
+- Foto selalu dipaksa ke resolusi asli lewat `_norm_twitter_photo_url()` (`?name=orig`).
+
+---
+
+## 5. Log kunci saat debug
+
+Cari baris-baris ini di log container:
+
+| Log | Arti |
+|---|---|
+| `facebook: kena login wall (status=... bytes=...)` | IP server diblok / cookie expired |
+| `facebook page ditolak: status=... bytes=...` | Header berubah atau IP diblok |
+| `facebook: halaman bertanda video tapi URL video nggak ketemu` | Pola regex di `extract_facebook_video_urls()` berubah |
+| `facebook foto via UA bot: 0` | Cookie expired / foto tidak ketemu |
+| `getmyfb gagal: status=... trigger=... body='...'` | getmyfb kena captcha / markup berubah |
+| `yt-dlp gagal: ...` | yt-dlp tidak bisa akses post |
+| `fxtwitter notfound untuk <id>, coba vxtwitter` | **Normal** — fallback aktif |
+| `vxtwitter ok untuk <id>` | Fallback berhasil |
+| `vxtwitter status 403` | Header salah — jangan pakai UA browser |
+
+---
+
+## 6. Uji cepat tanpa Telegram
+
+Butuh env dummy supaya `import bot` lolos `_require_env()`.
+
+```bash
+# Facebook
+API_ID=1 API_HASH=x BOT_TOKEN=x python -c "
+import bot
+print(bot.fetch_facebook_media_direct('https://www.facebook.com/share/1AHUomHxPE/'))
+"
+
+# Twitter
+API_ID=1 API_HASH=x BOT_TOKEN=x python -c "
+import bot
+print(bot.fetch_twitter_media_info('2131302208800981400'))
+"
+```
+
+Hasil yang diharapkan:
+
+- Facebook video → `{'type': 'video', 'play': 'https://...', 'quality': 'HD'}`
+- Facebook foto → `{'type': 'photo', 'photos': ['https://scontent...']}`
+- Twitter → `{'author': ..., 'items': [{'kind': 'video', 'url': ...}]}`
+
+Kalau `None`, cek log — biasanya IP diblok atau header berubah.
+
+### URL uji yang pernah dipakai
+
+| URL | Jenis | Status |
+|---|---|---|
+| `facebook.com/share/1AHUomHxPE/` | foto | ✅ |
+| `facebook.com/share/1Fou8RNKWE/` | foto (kasus login wall) | ✅ setelah fix |
+| `facebook.com/share/r/1Lhqvq8Wmc/` | video reel | ✅ |
+| `x.com/Nipsado_ked4h/status/2131302208800981400` | video (kasus tombstone) | ✅ setelah fix |
+
+---
+
+## 7. Catatan lingkungan
+
+- Dev container **tidak punya ffmpeg** → `generate_thumbnail()` return `None`.
+  Ini normal: video tetap terkirim, hanya tanpa thumbnail.
+- Dockerfile: `python:3.12-slim` + `ffmpeg` + `mediainfo`.
+- `requirements.txt`: requests, tqdm, pymediainfo, telethon, aiohttp, yt-dlp.
+- Scraper pihak ketiga (ssstik.io, musicaldown, getmyfb.com) rapuh — markup bisa
+  berubah kapan saja.
+- TikTok scraping gampang kena rate limit kalau dipakai rame-rame.
+
+---
+
+## 8. Riwayat perbaikan
+
+| Tanggal | Masalah | Perbaikan |
+|---|---|---|
+| Des 2026 | Facebook gagal total (getmyfb 429 captcha) | Tambah jalur utama `fetch_facebook_media_direct()` — scrape HTML post langsung |
+| Des 2026 | `/share/1Fou8RNKWE/` gagal (foto) | Fix 4 bug login wall di `_fb_get_page()` / `signed_out_page()` + fallback UA bot |
+| Des 2026 | Tweet baru gagal (`tombstone` fxtwitter) | Tambah fallback `_fetch_twitter_vx()` + `VXTWITTER_HEADERS` (UA non-browser) |

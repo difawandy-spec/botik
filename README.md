@@ -23,7 +23,11 @@ bot.py            # semua logika: parser TikTok, parser Facebook, handler Telegr
 vid_extract.py    # ekstraktor halaman web video (jalur "web video" / sangetods)
 Dockerfile        # python:3.12-slim + ffmpeg + mediainfo
 requirements.txt  # requests, tqdm, pymediainfo, telethon, aiohttp, yt-dlp
+NOTES.md          # catatan teknis mendalam: arsitektur, temuan API, log debug, riwayat perbaikan
 ```
+
+> **Kalau bot tiba-tiba error**, baca dulu [`NOTES.md`](NOTES.md) — di situ ada daftar
+> log debug, jebakan header per platform, dan riwayat perbaikan sebelumnya.
 
 ## Environment variable
 
@@ -95,6 +99,9 @@ Cookie `c_user`/`xs` biasanya tahan ~1 tahun, tapi bisa mati kalau logout/ganti 
 Tanpa cookie bot tetap jalan: foto biasanya cuma dapat yang pertama (via UA bot), video tetap normal.
 
 ## Catatan perawatan
+
+> Detail lengkap (arsitektur, temuan API, tabel log debug, riwayat perbaikan) ada di
+> **[`NOTES.md`](NOTES.md)**. Bagian di bawah ini ringkasannya saja.
 
 ### Facebook — urutan jalur (penting kalau ada error)
 
