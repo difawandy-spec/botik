@@ -677,10 +677,16 @@ def fetch_facebook_media_direct(url, limit=10):
 
 
 # ==========================================
-# HELPER X / TWITTER (api.fxtwitter.com)
+# HELPER X / TWITTER (api.fxtwitter.com + api.vxtwitter.com)
 # ==========================================
 TWITTER_URL_PATTERN = r'https?://(?:www\.|mobile\.|m\.)?(?:twitter\.com|x\.com)/\S+'
 FXTWITTER_API = "https://api.fxtwitter.com/status/{tweet_id}"
+# Cadangan: fxtwitter sering balas tombstone/404 untuk tweet baru atau yang
+# dibatasi, padahal vxtwitter masih bisa mengambilnya.
+VXTWITTER_API = "https://api.vxtwitter.com/status/{tweet_id}"
+# vxtwitter dilindungi Cloudflare dan justru MEMBLOKIR UA browser (403),
+# tapi meloloskan UA non-browser. Jangan pakai DEFAULT_HEADERS di sini.
+VXTWITTER_HEADERS = {"User-Agent": "curl/8.5.0", "Accept": "application/json"}
 
 
 def extract_tweet_id(url):
@@ -701,8 +707,17 @@ def pick_best_twitter_variant(variants):
     return max(mp4s, key=lambda v: int(v.get('bitrate') or 0))
 
 
-def fetch_twitter_media_info(tweet_id):
-    """Ambil media tweet via fxtwitter. Return dict {'videos': [...], 'photos': [...]} atau error."""
+def _norm_twitter_photo_url(photo_url):
+    """Paksa URL foto Twitter ke resolusi asli (name=orig)."""
+    if not photo_url:
+        return None
+    if re.search(r'[?&]name=', photo_url):
+        return re.sub(r'([?&])name=[A-Za-z0-9]+', r'\1name=orig', photo_url)
+    return photo_url + ('&' if '?' in photo_url else '?') + 'name=orig'
+
+
+def _fetch_twitter_fx(tweet_id):
+    """Ambil media tweet via fxtwitter. Return dict ternormalisasi / {'error': ...} / None."""
     payload = None
     for attempt in range(2):
         try:
@@ -726,9 +741,10 @@ def fetch_twitter_media_info(tweet_id):
         try:
             payload = res.json()
         except ValueError:
-            print(f"fxtwitter balas bukan JSON: {res.text[:160]}")
-            time.sleep(2)
-            continue
+            # fxtwitter balas halaman HTML (bukan JSON) untuk ID yang tidak valid.
+            # Percobaan ulang nggak akan mengubah hasil, jadi langsung berhenti.
+            print(f"fxtwitter balas bukan JSON (status {res.status_code}), anggap notfound")
+            return {"error": "notfound"}
         break
 
     if payload is None:
@@ -739,13 +755,6 @@ def fetch_twitter_media_info(tweet_id):
         return {"error": "notfound"}
 
     media = tweet.get("media") or {}
-
-    def _norm_photo_url(photo_url):
-        if not photo_url:
-            return None
-        if re.search(r'[?&]name=', photo_url):
-            return re.sub(r'([?&])name=[A-Za-z0-9]+', r'\1name=orig', photo_url)
-        return photo_url + ('&' if '?' in photo_url else '?') + 'name=orig'
 
     def _video_item(video):
         if not isinstance(video, dict):
@@ -786,7 +795,7 @@ def fetch_twitter_media_info(tweet_id):
         if mtype in ("video", "gif"):
             item = _video_item(raw)
         elif mtype == "photo":
-            purl = _norm_photo_url(raw.get("url"))
+            purl = _norm_twitter_photo_url(raw.get("url"))
             if purl:
                 item = {"kind": "photo", "url": purl}
         if not item:
@@ -809,6 +818,98 @@ def fetch_twitter_media_info(tweet_id):
         "photos": photos,
         "items": items,
     }
+
+
+def _fetch_twitter_vx(tweet_id):
+    """Cadangan: ambil media tweet via vxtwitter (struktur JSON berbeda)."""
+    try:
+        res = requests.get(
+            VXTWITTER_API.format(tweet_id=tweet_id),
+            headers=VXTWITTER_HEADERS,
+            timeout=30
+        )
+    except requests.RequestException as e:
+        print(f"vxtwitter error: {e}")
+        return None
+
+    if res.status_code == 404:
+        return {"error": "notfound"}
+    if res.status_code != 200:
+        print(f"vxtwitter status {res.status_code}: {res.text[:160]}")
+        return None
+
+    try:
+        payload = res.json()
+    except ValueError:
+        print(f"vxtwitter balas bukan JSON: {res.text[:160]}")
+        return None
+
+    if not isinstance(payload, dict) or not payload.get("tweetID"):
+        return {"error": "notfound"}
+
+    items = []
+    seen_urls = set()
+    for media in (payload.get("media_extended") or []):
+        if not isinstance(media, dict):
+            continue
+        mtype = media.get("type")
+        url = media.get("url")
+        if not url or url in seen_urls:
+            continue
+        if mtype == "video":
+            size = media.get("size") or {}
+            items.append({
+                "kind": "video",
+                "url": url,
+                "width": size.get("width") or 0,
+                "height": size.get("height") or 0,
+                "duration": int((media.get("duration_millis") or 0) / 1000),
+                "is_gif": False,
+            })
+        elif mtype == "gif":
+            items.append({
+                "kind": "video", "url": url, "is_gif": True,
+                "duration": 0, "width": 0, "height": 0,
+            })
+        elif mtype == "image":
+            purl = _norm_twitter_photo_url(url)
+            if purl:
+                items.append({"kind": "photo", "url": purl})
+            else:
+                continue
+        else:
+            continue
+        seen_urls.add(url)
+
+    return {
+        "id": tweet_id,
+        "author": payload.get("user_screen_name") or "",
+        "text": (payload.get("text") or "").strip(),
+        "created_at": payload.get("date") or "",
+        "videos": [i for i in items if i["kind"] == "video"],
+        "photos": [i["url"] for i in items if i["kind"] == "photo"],
+        "items": items,
+    }
+
+
+def fetch_twitter_media_info(tweet_id):
+    """Ambil media tweet. Coba fxtwitter dulu, lalu vxtwitter kalau gagal.
+
+    Return dict {'videos': [...], 'photos': [...], 'items': [...]} atau {'error': ...}.
+    """
+    data = _fetch_twitter_fx(tweet_id)
+    if data and not data.get("error"):
+        return data
+
+    # fxtwitter balas 404/tombstone untuk tweet baru atau yang dibatasi,
+    # padahal vxtwitter masih bisa mengambilnya.
+    if data and data.get("error") == "notfound":
+        print(f"fxtwitter notfound untuk {tweet_id}, coba vxtwitter")
+    fallback = _fetch_twitter_vx(tweet_id)
+    if fallback and not fallback.get("error"):
+        print(f"vxtwitter ok untuk {tweet_id}")
+        return fallback
+    return data or fallback
 
 # ==========================================
 # HELPER WEB VIDEO (halaman post -> mp4/m3u8)

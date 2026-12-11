@@ -9,7 +9,7 @@ Bot Telegram buat ngunduh video/foto TikTok sama video Facebook/Reels, terus dik
 | TikTok | Video tanpa watermark, foto/carousel | scrape endpoint web TikTok (`fetch_tiktok_media_info`) |
 | Facebook | Reels, video, link share (`/share/...`, `/share/r/...`, `/share/v/...`), `fb.watch` | **Jalur 1 (utama):** scrape HTML halaman post langsung (`fetch_facebook_media_direct`) → ambil `browser_native_hd_url` / `browser_native_sd_url` dari JSON di HTML. **Jalur 2:** [getmyfb.com](https://getmyfb.com) → link `ssscdn.io`. **Jalur 3:** **yt-dlp**. Semua otomatis fallback berurutan |
 | Facebook foto | Postingan foto tunggal & carousel (`/share/p/...`) | Foto diambil langsung dari HTML postingan (og:image + semua `scontent.../t39.30808-6/`, param `ctp` dibuang biar resolusi asli). Kalau FB ngeblok IP server, fallback ke UA bot (`TelegramBot (like TwitterBot)`) yang biasanya lolos login wall — dapatnya foto pertama saja |
-| X / Twitter | Video, GIF, foto (maks 4 video / 10 foto per tweet) | `api.fxtwitter.com/status/<id>` → pilih variant MP4 bitrate tertinggi; foto dikirim album dengan `?name=orig` biar resolusi penuh |
+| X / Twitter | Video, GIF, foto (maks 4 video / 10 foto per tweet) | `api.fxtwitter.com/status/<id>` → pilih variant MP4 bitrate tertinggi; foto dikirim album dengan `?name=orig` biar resolusi penuh. Kalau fxtwitter balas 404/tombstone, otomatis fallback ke `api.vxtwitter.com` |
 
 - Deteksi link otomatis dari teks pesan (boleh ada teks lain di sekitarnya).
 - Link profil Facebook diabaikan biar bot nggak nyahut di grup.
@@ -127,6 +127,21 @@ Facebook membalas **HTTP 200** untuk halaman login, jadi status code saja tidak 
 - Halaman ringan UA bot tetap diterima kalau mengandung `og:image` / `og:video`.
 
 Kalau suatu saat foto/video Facebook tiba-tiba gagal padahal sebelumnya jalan, cek log `facebook: kena login wall` — biasanya IP server diblok atau cookie expired.
+
+### X / Twitter — dua API berlapis
+
+`fetch_twitter_media_info()` mencoba dua penyedia:
+
+1. **`_fetch_twitter_fx()`** — `api.fxtwitter.com/status/<id>`. Jalur utama, struktur JSON rapi (`media.all`).
+2. **`_fetch_twitter_vx()`** — `api.vxtwitter.com/status/<id>`. Fallback kalau fxtwitter balas **404 `tombstone` / `unavailable`**, yang sering terjadi untuk **tweet baru** (baru beberapa jam) atau tweet yang dibatasi.
+
+Jebakan penting:
+
+- **vxtwitter memblokir User-Agent browser.** Pakai UA Chrome → **403 "Just a moment..."** (Cloudflare). UA non-browser (`curl/8.5.0`, `python-requests`, atau tanpa UA) → **200 OK**. Karena itu ada konstanta terpisah `VXTWITTER_HEADERS` — **jangan** pakai `DEFAULT_HEADERS` di sana.
+- Struktur JSON vxtwitter berbeda: `media_extended[]` (bukan `media.all`), `type` = `video`/`gif`/`image`, `size{width,height}`, `duration_millis`, `user_screen_name`, `date`.
+- fxtwitter membalas **HTML** (bukan JSON) untuk ID yang tidak valid → langsung dianggap `notfound`, tanpa retry.
+
+Log: `fxtwitter notfound untuk <id>, coba vxtwitter` lalu `vxtwitter ok untuk <id>` = fallback bekerja normal.
 
 ### Lain-lain
 
