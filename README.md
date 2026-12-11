@@ -7,8 +7,8 @@ Bot Telegram buat ngunduh video/foto TikTok sama video Facebook/Reels, terus dik
 | Sumber | Yang didukung | Cara kerja |
 |---|---|---|
 | TikTok | Video tanpa watermark, foto/carousel | scrape endpoint web TikTok (`fetch_tiktok_media_info`) |
-| Facebook | Reels, video, link share (`/share/r/...`, `/share/v/...`), `fb.watch` | scrape [getmyfb.com](https://getmyfb.com) → link `ssscdn.io` (HD 720p, fallback SD 360p); kalau getmyfb diblok (sering di IP datacenter), otomatis fallback ke **yt-dlp** |
-| Facebook foto | Postingan foto tunggal & carousel (`/share/p/...`) | getmyfb cuma kasih placeholder, jadi foto diambil langsung dari HTML postingan (og:image + semua `scontent.../t39.30808-6/`, param `ctp` dibuang biar resolusi asli). Kalau FB ngeblok IP server, fallback ke UA bot (`TelegramBot (like TwitterBot)`) yang biasanya lolos login wall — dapatnya foto pertama saja |
+| Facebook | Reels, video, link share (`/share/...`, `/share/r/...`, `/share/v/...`), `fb.watch` | **Jalur 1 (utama):** scrape HTML halaman post langsung (`fetch_facebook_media_direct`) → ambil `browser_native_hd_url` / `browser_native_sd_url` dari JSON di HTML. **Jalur 2:** [getmyfb.com](https://getmyfb.com) → link `ssscdn.io`. **Jalur 3:** **yt-dlp**. Semua otomatis fallback berurutan |
+| Facebook foto | Postingan foto tunggal & carousel (`/share/p/...`) | Foto diambil langsung dari HTML postingan (og:image + semua `scontent.../t39.30808-6/`, param `ctp` dibuang biar resolusi asli). Kalau FB ngeblok IP server, fallback ke UA bot (`TelegramBot (like TwitterBot)`) yang biasanya lolos login wall — dapatnya foto pertama saja |
 | X / Twitter | Video, GIF, foto (maks 4 video / 10 foto per tweet) | `api.fxtwitter.com/status/<id>` → pilih variant MP4 bitrate tertinggi; foto dikirim album dengan `?name=orig` biar resolusi penuh |
 
 - Deteksi link otomatis dari teks pesan (boleh ada teks lain di sekitarnya).
@@ -20,8 +20,9 @@ Bot Telegram buat ngunduh video/foto TikTok sama video Facebook/Reels, terus dik
 
 ```
 bot.py            # semua logika: parser TikTok, parser Facebook, handler Telegram, health check
+vid_extract.py    # ekstraktor halaman web video (jalur "web video" / sangetods)
 Dockerfile        # python:3.12-slim + ffmpeg + mediainfo
-requirements.txt  # requests, tqdm, pymediainfo, telethon, aiohttp
+requirements.txt  # requests, tqdm, pymediainfo, telethon, aiohttp, yt-dlp
 ```
 
 ## Environment variable
@@ -95,7 +96,40 @@ Tanpa cookie bot tetap jalan: foto biasanya cuma dapat yang pertama (via UA bot)
 
 ## Catatan perawatan
 
-- **getmyfb.com** itu situs pihak ketiga: kalau markup hasil `/process` berubah, sesuaikan `parse_getmyfb_html()`. Endpoint-nya `POST https://getmyfb.com/process` dengan form `id=<url>&locale=en` + header `HX-Request: true`; hasil sukses ditandai header `hx-trigger: resultsuccess`, gagal `resultfail`/`resultisprivate`.
-- Kalau getmyfb balas challenge Cloudflare (sering dari IP datacenter: Railway, VPS luar), bot otomatis lanjut ke `download_facebook_via_ytdlp()`. Kegagalan getmyfb dicatat di log: `getmyfb gagal: status=... trigger=... body='...'`.
-- Link download `ssscdn.io` cuma valid sementara (token base64) — download harus langsung setelah scrape.
+### Facebook — urutan jalur (penting kalau ada error)
+
+`handle_facebook_message()` mencoba 3 jalur berurutan. Kalau Facebook rusak lagi, cek log untuk tahu jalur mana yang gagal:
+
+1. **`fetch_facebook_media_direct()`** — GET halaman post pakai `FACEBOOK_PAGE_HEADERS`, lalu `extract_facebook_video_urls()` ambil URL video dari HTML.
+   - Header **wajib** ada `Sec-Fetch-Dest/Mode/Site` + `Upgrade-Insecure-Requests`. Tanpa itu Facebook balas **HTTP 400**.
+   - URL video di HTML bentuknya JSON-escaped (`https:\/\/...`), jadi harus lewat `_unescape_fb_url()`.
+   - Pola yang dicari (urut prioritas): `"browser_native_hd_url"` → `"playable_url_quality_hd"` → `"browser_native_sd_url"` → `"playable_url"`.
+   - Kalau pola ini berubah, sesuaikan `extract_facebook_video_urls()`.
+   - Log sukses: tidak ada (langsung download). Log gagal: `facebook page ditolak: status=... bytes=...` atau `facebook: halaman bertanda video tapi URL video nggak ketemu`.
+2. **`fetch_facebook_media_info()`** (getmyfb.com) — sering balas **429 `captcha_required`** dari IP datacenter. Kalau markup `/process` berubah, sesuaikan `parse_getmyfb_html()`. Endpoint: `POST https://getmyfb.com/process` form `id=<url>&locale=en` + header `HX-Request: true`; sukses ditandai header `hx-trigger: resultsuccess`, gagal `resultfail`/`resultisprivate`. Log: `getmyfb gagal: status=... trigger=... body='...'`.
+3. **`download_facebook_via_ytdlp()`** — paling akhir. Masih andal untuk **reel**, tapi sering gagal untuk post video tipe-foto. Log: `yt-dlp gagal: ...`.
+
+### Facebook — deteksi tipe post
+
+- `page_is_video_post()` cek `"__typename":"Video"` / `"is_video":true` / `browser_native_hd_url` / `playable_url`.
+- **Jangan asumsikan `/share/XXXX/` itu video** — bisa foto. Kalau bukan video, `_parse_facebook_photos()` yang jalan.
+- Link download `ssscdn.io` (jalur getmyfb) cuma valid sementara (token base64) — download harus langsung setelah scrape.
+- Unduh file dari `fbcdn`/`scontent` pakai UA Chrome + `Referer: https://www.facebook.com/` → 200 OK.
+
+### Lain-lain
+
+- **getmyfb.com** itu situs pihak ketiga, markup-nya bisa berubah kapan saja.
 - TikTok scraping gampang kena rate limit kalau dipakai rame-rame.
+- `ffmpeg` + `mediainfo` harus ada di PATH. Tanpa `ffmpeg`, `generate_thumbnail()` diam-diam return `None` (video tetap terkirim, cuma tanpa thumbnail) — ini normal di dev container.
+
+## Uji cepat tanpa Telegram
+
+```bash
+# butuh env dummy biar import bot.py lolos
+API_ID=1 API_HASH=x BOT_TOKEN=x python -c "
+import bot
+print(bot.fetch_facebook_media_direct('https://www.facebook.com/share/1AHUomHxPE/'))
+"
+```
+
+Kalau hasilnya `{'type': 'video', 'play': 'https://...', 'quality': 'HD'}` berarti jalur utama sehat. Kalau `None`, cek log `facebook page ditolak:` — biasanya IP diblok atau header berubah.
