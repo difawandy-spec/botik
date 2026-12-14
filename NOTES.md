@@ -181,6 +181,37 @@ download — dan itu butuh cookie sesi login.
 - Tanpa cookie, caption video diberi tanda
   `⚠️ Preview 120s dari total 300s (bukan file penuh)` supaya user tahu.
 
+### Jebakan domain cookie (penyebab "cookie sudah diisi tapi tetap preview")
+
+Ini bug paling mudah kena saat setup cookie. Terverifikasi Des 2026:
+
+- Bot memanggil API di **`m-intldrive.ucweb.com`**, tapi user login di
+  **`drive.ucweb.com`**.
+- `drive.ucweb.com` menaruh cookie sebagai **host-only** (`domain='drive.ucweb.com'`,
+  tanpa titik di depan). Cookie host-only **tidak dikirim** ke host lain.
+- Cookie hasil export juga sering discope ke `.drive.ucweb.com` — itu pun
+  **tidak cocok** dengan `m-intldrive.ucweb.com`.
+- Akibatnya `save` tetap dianggap belum login dan membalas:
+
+  ```json
+  {"status":500,"code":15000,"message":"inner error, requestId ..."}
+  ```
+
+  **`code 15000` = cookie tidak terkirim / tidak valid**, bukan masalah `stoken`.
+
+**Solusi:** `uc_cookie_helper.py` melebarkan semua cookie `ucweb.com` ke
+`.ucweb.com` + `include_sub=TRUE`. Sudah diuji — header `Cookie` yang keluar ke
+`m-intldrive.ucweb.com` berisi cookie tersebut.
+
+Catatan teknis lain:
+
+- `MozillaCookieJar` **mewajibkan** baris header `# Netscape HTTP Cookie File`.
+  Tanpa itu: `LoadError: does not look like a Netscape format cookies file`.
+- Baris `#HttpOnly_...` **adalah data cookie**, bukan komentar — jangan dibuang
+  saat memproses file. Helper sudah menanganinya.
+- `save` tanpa cookie membalas **HTTP 500 `code 15000`**, bukan 401. Jadi jangan
+  mengandalkan status code untuk mendeteksi "belum login".
+
 ---
 
 ## 6. Log kunci saat debug
@@ -200,6 +231,10 @@ Cari baris-baris ini di log container:
 | `vxtwitter status 403` | Header salah — jangan pakai UA browser |
 | `uc full gagal: ...` | File penuh gagal (cookie expired / kuota) → lanjut preview |
 | `uc preview gagal: ...` | Gagal total, tidak ada media |
+| `uc drive save gagal: code=15000` | **Cookie tidak terkirim** → jalankan `uc_cookie_helper.py` |
+| `uc drive save gagal: code=<lain>` | `stoken` expired → kirim ulang link |
+| `uc drive save task gagal` | Kuota drive akun penuh |
+| `uc drive download gagal: code=...` | File ter-save tapi link download ditolak |
 
 ---
 

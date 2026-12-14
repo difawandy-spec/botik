@@ -22,6 +22,7 @@ Bot Telegram buat ngunduh video/foto TikTok, video Facebook/Reels, media X/Twitt
 ```
 bot.py            # semua logika: parser TikTok, parser Facebook, handler Telegram, health check
 vid_extract.py    # ekstraktor halaman web video (jalur "web video" / sangetods)
+uc_cookie_helper.py  # helper normalisasi cookie UC Drive + cetak base64
 Dockerfile        # python:3.12-slim + ffmpeg + mediainfo
 requirements.txt  # requests, tqdm, pymediainfo, telethon, aiohttp, yt-dlp
 NOTES.md          # catatan teknis mendalam: arsitektur, temuan API, log debug, riwayat perbaikan
@@ -105,17 +106,40 @@ Tanpa cookie bot tetap jalan: foto biasanya cuma dapat yang pertama (via UA bot)
 
 Link share UC Drive bisa dibaca tanpa login, tapi API preview cuma mengirim **potongan 120 detik pertama**. Untuk dapat file utuh, bot harus "save" file ke akun UC Drive sendiri lalu minta link download — dan itu butuh cookie sesi login.
 
-1. Login `drive.ucweb.com` di browser, export cookie domain `ucweb.com` pakai ekstensi "Get cookies.txt LOCALLY" → `drive.ucweb.com_cookies.txt`.
-2. Lokal: taruh di folder ini (nama `uc_cookies.txt` atau `drive.ucweb.com_cookies.txt`), atau set `UC_COOKIE_FILE`.
-3. Server:
+Tanpa cookie, `save` dibalas `code 15000 inner error`, jadi cookie memang wajib untuk file penuh.
+
+### Langkah setup
+
+1. **Login** ke `https://drive.ucweb.com` di browser desktop.
+2. **Export cookie** pakai ekstensi "Get cookies.txt LOCALLY" → simpan sebagai `drive.ucweb.com_cookies.txt`.
+3. **Normalkan domainnya** dengan helper (penting, lihat catatan di bawah):
    ```bash
-   base64 -w0 drive.ucweb.com_cookies.txt > uc_cookies.b64.txt
+   python uc_cookie_helper.py drive.ucweb.com_cookies.txt
    ```
-   Copy isi `uc_cookies.b64.txt` ke env var `UC_COOKIES_B64`, lalu hapus file b64-nya.
+   Helper menghasilkan `uc_cookies.txt` + satu baris base64.
+4. **Lokal:** `uc_cookies.txt` sudah otomatis terpakai (bot mencarinya di folder ini).
+5. **Railway:** copy baris base64 dari output helper ke env var `UC_COOKIES_B64`, lalu hapus file `uc_cookies.txt` dari repo.
+
+### Kenapa perlu helper (jebakan domain cookie)
+
+Bot memanggil API di **`m-intldrive.ucweb.com`**, tapi kamu login di **`drive.ucweb.com`**. Cookie hasil export biasanya host-only atau discope ke `.drive.ucweb.com` — dan cookie seperti itu **tidak dikirim** ke `m-intldrive.ucweb.com`. Akibatnya request `save` tetap dianggap belum login.
+
+Helper melebarkan semua cookie `ucweb.com` ke `.ucweb.com` supaya ikut terkirim ke host API. Sudah diuji: header `Cookie` yang keluar ke `m-intldrive.ucweb.com` berisi cookie tersebut.
+
+### Kalau masih gagal
+
+Cek log container:
+
+| Log | Arti |
+|---|---|
+| `uc drive save gagal: code=15000` | Cookie tidak terkirim / tidak valid → jalankan helper, cek domain |
+| `uc drive save gagal: code=...` (lain) | `stoken` expired → kirim ulang link-nya |
+| `uc drive save task gagal` | Kuota drive akun penuh (file hasil `save` beneran menempati ruang) |
+| `uc drive download gagal: code=...` | File sudah di-save tapi link download ditolak |
+
+Cookie `__puus` biasanya tahan lama, tapi bisa mati kalau logout. Kalau file penuh berhenti jalan padahal sebelumnya bisa, export ulang cookie-nya.
 
 **Tanpa cookie bot tetap jalan** — cuma dapat preview 120 detik, dan caption video diberi tanda `⚠️ Preview 120s dari total 300s (bukan file penuh)`.
-
-Kalau `UC_COOKIES_B64` diisi tapi file penuh tetap gagal, cek log `uc full gagal:` — biasanya `stoken` expired atau kuota drive akun penuh (file hasil `save` beneran menempati ruang drive kamu).
 
 ## Catatan perawatan
 
