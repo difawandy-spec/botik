@@ -1,6 +1,6 @@
-# Botik — TikTok & Facebook Downloader Bot
+# Botik — TikTok, Facebook, X & UC Drive Downloader Bot
 
-Bot Telegram buat ngunduh video/foto TikTok sama video Facebook/Reels, terus dikirim balik ke chat tanpa watermark. Jalan di Koyeb/Railway/Render (ada HTTP health check bawaan).
+Bot Telegram buat ngunduh video/foto TikTok, video Facebook/Reels, media X/Twitter, dan video dari link share UC Drive, terus dikirim balik ke chat tanpa watermark. Jalan di Koyeb/Railway/Render (ada HTTP health check bawaan).
 
 ## Fitur
 
@@ -10,6 +10,7 @@ Bot Telegram buat ngunduh video/foto TikTok sama video Facebook/Reels, terus dik
 | Facebook | Reels, video, link share (`/share/...`, `/share/r/...`, `/share/v/...`), `fb.watch` | **Jalur 1 (utama):** scrape HTML halaman post langsung (`fetch_facebook_media_direct`) → ambil `browser_native_hd_url` / `browser_native_sd_url` dari JSON di HTML. **Jalur 2:** [getmyfb.com](https://getmyfb.com) → link `ssscdn.io`. **Jalur 3:** **yt-dlp**. Semua otomatis fallback berurutan |
 | Facebook foto | Postingan foto tunggal & carousel (`/share/p/...`) | Foto diambil langsung dari HTML postingan (og:image + semua `scontent.../t39.30808-6/`, param `ctp` dibuang biar resolusi asli). Kalau FB ngeblok IP server, fallback ke UA bot (`TelegramBot (like TwitterBot)`) yang biasanya lolos login wall — dapatnya foto pertama saja |
 | X / Twitter | Video, GIF, foto (maks 4 video / 10 foto per tweet) | `api.fxtwitter.com/status/<id>` → pilih variant MP4 bitrate tertinggi; foto dikirim album dengan `?name=orig` biar resolusi penuh. Kalau fxtwitter balas 404/tombstone, otomatis fallback ke `api.vxtwitter.com` |
+| UC Drive | Video dari link share (`uc-share.com/s/...`, `drive.ucweb.com/s/...`) | `POST /1/clouddrive/share/sharepage/v2/detail` → metadata + `stoken` + `fid_token`, lalu `video_preview` → URL MP4. **Tanpa cookie cuma dapat preview 120 detik**; dengan cookie (`UC_COOKIES_B64`) ambil file asli lewat `save` → `file/download` |
 
 - Deteksi link otomatis dari teks pesan (boleh ada teks lain di sekitarnya).
 - Link profil Facebook diabaikan biar bot nggak nyahut di grup.
@@ -40,6 +41,8 @@ NOTES.md          # catatan teknis mendalam: arsitektur, temuan API, log debug, 
 | `FB_PROXY` | tidak | — (proxy `http://user:pass@host:port` khusus request ke facebook.com, kalau IP server diblok) |
 | `FB_COOKIE_FILE` | tidak | path cookie Netscape kalau nggak mau taruh di folder bot |
 | `FB_COOKIES_B64` | tidak | isi file cookie yang di-base64 (dipakai kalau deploy di server, misal Railway) |
+| `UC_COOKIE_FILE` | tidak | path cookie Netscape untuk ucweb.com |
+| `UC_COOKIES_B64` | tidak | isi file cookie UC Drive yang di-base64 (untuk server) |
 
 Jangan commit nilai aslinya. Kalau jalan di Koyeb, isi lewat tab **Environment**.
 
@@ -98,6 +101,22 @@ Cookie `c_user`/`xs` biasanya tahan ~1 tahun, tapi bisa mati kalau logout/ganti 
 
 Tanpa cookie bot tetap jalan: foto biasanya cuma dapat yang pertama (via UA bot), video tetap normal.
 
+## Cookie UC Drive (opsional — buat file penuh)
+
+Link share UC Drive bisa dibaca tanpa login, tapi API preview cuma mengirim **potongan 120 detik pertama**. Untuk dapat file utuh, bot harus "save" file ke akun UC Drive sendiri lalu minta link download — dan itu butuh cookie sesi login.
+
+1. Login `drive.ucweb.com` di browser, export cookie domain `ucweb.com` pakai ekstensi "Get cookies.txt LOCALLY" → `drive.ucweb.com_cookies.txt`.
+2. Lokal: taruh di folder ini (nama `uc_cookies.txt` atau `drive.ucweb.com_cookies.txt`), atau set `UC_COOKIE_FILE`.
+3. Server:
+   ```bash
+   base64 -w0 drive.ucweb.com_cookies.txt > uc_cookies.b64.txt
+   ```
+   Copy isi `uc_cookies.b64.txt` ke env var `UC_COOKIES_B64`, lalu hapus file b64-nya.
+
+**Tanpa cookie bot tetap jalan** — cuma dapat preview 120 detik, dan caption video diberi tanda `⚠️ Preview 120s dari total 300s (bukan file penuh)`.
+
+Kalau `UC_COOKIES_B64` diisi tapi file penuh tetap gagal, cek log `uc full gagal:` — biasanya `stoken` expired atau kuota drive akun penuh (file hasil `save` beneran menempati ruang drive kamu).
+
 ## Catatan perawatan
 
 > Detail lengkap (arsitektur, temuan API, tabel log debug, riwayat perbaikan) ada di
@@ -150,6 +169,24 @@ Jebakan penting:
 
 Log: `fxtwitter notfound untuk <id>, coba vxtwitter` lalu `vxtwitter ok untuk <id>` = fallback bekerja normal.
 
+### UC Drive — alur 3 langkah
+
+`fetch_uc_drive_media()` menjalankan urutan:
+
+1. **`fetch_uc_drive_info()`** — `POST https://m-intldrive.ucweb.com/1/clouddrive/share/sharepage/v2/detail` dengan body `{pwd_id, passcode:"", force:0, page:1, size:50, ...}`. Hasilnya metadata file + **`stoken`** + **`fid_token`** (dua token ini wajib untuk langkah berikutnya).
+2. **`fetch_uc_drive_full()`** — hanya jalan kalau ada cookie. `POST .../sharepage/save` (simpan ke drive sendiri) → poll `GET /1/clouddrive/task` sampai `status: 2` → `POST /1/clouddrive/file/download` → `download_url`.
+3. **`fetch_uc_drive_preview()`** — fallback tanpa cookie. `GET .../sharepage/video_preview?fid=&fid_token=&pwd_id=&stoken=` + header `x-clouddrive-st: <stoken>` → URL MP4 potongan 120 detik.
+
+Jebakan penting:
+
+- **Header `X-U-Req-Res-Encoding: no` wajib ada.** Tanpa itu respons UC Drive dienkripsi (`x-u-content-encoding: wg`) dan JSON-nya tidak bisa diparse. Header ini juga dipakai web UC Drive sendiri.
+- **Error UC Drive tetap dibalas JSON**, sering dengan HTTP 404. Jadi `_uc_post_json()` memparse body **tanpa peduli status code** — jangan tambahkan `raise_for_status()`.
+- Kode error yang perlu dikenali: `41006` / pesan `"does not exist"` → link mati (`{"error":"notfound"}`); pesan mengandung `passcode` atau kode `41016`/`41017` → link privat (`{"error":"private"}`).
+- `stoken` punya masa berlaku. Kalau `save`/`file/download` gagal padahal cookie masih hidup, ambil ulang info share-nya (jangan cache `stoken`).
+- File hasil `save` **beneran masuk ke drive akun** yang cookie-nya dipakai, jadi kuota bisa penuh kalau dipakai terus.
+
+Log: `uc full gagal: ...` (lanjut ke preview), `uc preview gagal: ...` (gagal total).
+
 ### Lain-lain
 
 - **getmyfb.com** itu situs pihak ketiga, markup-nya bisa berubah kapan saja.
@@ -167,3 +204,16 @@ print(bot.fetch_facebook_media_direct('https://www.facebook.com/share/1AHUomHxPE
 ```
 
 Kalau hasilnya `{'type': 'video', 'play': 'https://...', 'quality': 'HD'}` berarti jalur utama sehat. Kalau `None`, cek log `facebook page ditolak:` — biasanya IP diblok atau header berubah.
+
+Uji UC Drive:
+
+```bash
+API_ID=1 API_HASH=x BOT_TOKEN=x python -c "
+import bot
+info = bot.fetch_uc_drive_info('75a3022012de4')
+print(info)
+print(bot.fetch_uc_drive_preview(info))
+"
+```
+
+`info` berisi `file_name`, `size`, `duration`, `stoken`. Kalau `{'error': 'notfound'}` berarti share ID salah/link mati; `{'error': 'private'}` berarti butuh passcode.

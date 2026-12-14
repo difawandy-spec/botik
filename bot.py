@@ -85,6 +85,37 @@ def get_facebook_cookie_file():
             return path
     return None
 
+
+# Cookie UC Drive (opsional). Tanpa cookie bot cuma dapat preview 120 detik;
+# dengan cookie bisa ambil file asli lewat alur save -> file/download.
+UC_COOKIE_FILE = os.getenv("UC_COOKIE_FILE", "").strip()
+UC_COOKIES_B64 = os.getenv("UC_COOKIES_B64", "").strip()
+
+
+def get_uc_cookie_file():
+    """Path file cookie Netscape buat ucweb.com, atau None kalau nggak ada."""
+    if UC_COOKIES_B64:
+        target = os.path.join(TEMP_DIR, "uc_cookies.txt")
+        if not os.path.exists(target):
+            try:
+                with open(target, "wb") as f:
+                    f.write(base64.b64decode(UC_COOKIES_B64))
+                os.chmod(target, 0o600)
+            except Exception as e:
+                print(f"UC_COOKIES_B64 gagal dipakai: {e}")
+                return None
+        return target
+
+    candidates = [UC_COOKIE_FILE] if UC_COOKIE_FILE else []
+    candidates += [
+        os.path.join(BASE_DIR, "uc_cookies.txt"),
+        os.path.join(BASE_DIR, "drive.ucweb.com_cookies.txt"),
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return None
+
 client = TelegramClient(os.path.join(BASE_DIR, "bot_session"), API_ID, API_HASH)
 
 
@@ -911,6 +942,282 @@ def fetch_twitter_media_info(tweet_id):
         return fallback
     return data or fallback
 
+
+# ==========================================
+# HELPER UC DRIVE (uc-share.com / drive.ucweb.com)
+# ==========================================
+# Alur web UC Drive: share -> save ke akun sendiri -> file/download.
+# Tanpa login cuma dapat preview 120 detik lewat video_preview.
+UC_URL_PATTERN = r'https?://(?:uc-share\.com|(?:[a-zA-Z0-9_-]+\.)*ucweb\.com)/s/[A-Za-z0-9]+'
+UC_API_BASE = "https://m-intldrive.ucweb.com"
+UC_DETAIL_API = f"{UC_API_BASE}/1/clouddrive/share/sharepage/v2/detail"
+UC_VIDEO_PREVIEW_API = f"{UC_API_BASE}/1/clouddrive/share/sharepage/video_preview"
+UC_SAVE_API = f"{UC_API_BASE}/1/clouddrive/share/sharepage/save"
+UC_FILE_DOWNLOAD_API = f"{UC_API_BASE}/1/clouddrive/file/download"
+
+# Respons API UC Drive bisa terenkripsi (header x-u-content-encoding: wg) yang
+# dekripsinya lewat native bridge Electron — mustahil di Python. Header di bawah
+# mematikan enkripsi itu (dipakai juga oleh web UC Drive sendiri).
+UC_HEADERS = {
+    **DEFAULT_HEADERS,
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Content-Type": "application/json",
+    "Origin": "https://drive.ucweb.com",
+    "Referer": "https://drive.ucweb.com/",
+    "X-U-Req-Res-Encoding": "no",
+}
+
+
+def extract_uc_share_id(url):
+    """Ambil ID share dari link UC Drive. None kalau bukan link share."""
+    match = re.search(r'/s/([A-Za-z0-9]+)', url or '')
+    return match.group(1) if match else None
+
+
+def _uc_session():
+    """Session requests dengan cookie UC Drive (kalau ada)."""
+    session = requests.Session()
+    session.headers.update(UC_HEADERS)
+    cookie_file = get_uc_cookie_file()
+    if cookie_file:
+        jar = MozillaCookieJar(cookie_file)
+        try:
+            jar.load(ignore_discard=True, ignore_expires=True)
+            session.cookies.update(jar)
+        except Exception as e:
+            print(f"cookie uc drive gagal dimuat: {e}")
+    return session
+
+
+def _uc_post_json(session, url, payload, stoken=None):
+    """POST JSON ke API UC Drive. Return dict respons atau None."""
+    headers = {"x-clouddrive-st": stoken} if stoken else {}
+    try:
+        res = session.post(url, json=payload, headers=headers, timeout=30)
+    except requests.RequestException as e:
+        print(f"uc drive request error: {e}")
+        return None
+    # Error UC Drive tetap dibalas JSON (mis. 404 code=41006 "shared does not exist"),
+    # jadi coba parse dulu sebelum menyerah berdasarkan status code.
+    try:
+        return res.json()
+    except ValueError:
+        print(f"uc drive status {res.status_code}: {res.text[:160]}")
+        return None
+
+
+def fetch_uc_drive_info(share_id):
+    """Ambil metadata share UC Drive (nama file, ukuran, durasi, stoken, fid_token).
+
+    Return dict atau {'error': ...} atau None.
+    """
+    session = _uc_session()
+    payload = {
+        "pwd_id": share_id,
+        "passcode": "",
+        "force": 0,
+        "page": 1,
+        "size": 50,
+        "fetch_banner": "0",
+        "fetch_share": "0",
+        "fetch_total": 1,
+        "sort": "file_type:asc,file_name:asc",
+        "banner_platform": "pc",
+        "fetch_error_background": 1,
+        "web_platform": "pc",
+        "fetch_follow_status": 1,
+        "ip_limit": 0,
+    }
+    data = _uc_post_json(session, UC_DETAIL_API, payload)
+    if not data:
+        return None
+
+    if data.get("code") != 0:
+        code = data.get("code")
+        message = (data.get("message") or "").lower()
+        print(f"uc drive detail gagal: code={code} message={message[:120]}")
+        if code == 41006 or "does not exist" in message:
+            return {"error": "notfound"}
+        if "passcode" in message or code in (41016, 41017):
+            return {"error": "private"}
+        return {"error": "fail"}
+
+    body = data.get("data") or {}
+    token_info = body.get("token_info") or {}
+    files = ((body.get("detail_info") or {}).get("list")) or []
+    if not files:
+        return {"error": "empty"}
+
+    first = files[0]
+    return {
+        "share_id": share_id,
+        "stoken": token_info.get("stoken") or "",
+        "title": token_info.get("title") or first.get("file_name") or "",
+        "file_name": first.get("file_name") or "",
+        "fid": first.get("fid") or "",
+        "fid_token": first.get("share_fid_token") or "",
+        "size": first.get("size") or 0,
+        "duration": first.get("duration") or 0,
+        "width": first.get("video_width") or 0,
+        "height": first.get("video_height") or 0,
+        "format_type": first.get("format_type") or "",
+        "thumbnail": first.get("thumbnail") or "",
+        "is_video": (first.get("obj_category") == "video"
+                     or str(first.get("format_type", "")).startswith("video/")),
+        "file_count": len(files),
+    }
+
+
+def fetch_uc_drive_preview(info):
+    """Ambil URL preview video (maks 120 detik). Return dict atau None."""
+    session = _uc_session()
+    params = {
+        "fid": info["fid"],
+        "fid_token": info["fid_token"],
+        "pwd_id": info["share_id"],
+        "stoken": info["stoken"],
+    }
+    headers = {"x-clouddrive-st": info["stoken"]}
+    try:
+        res = session.get(UC_VIDEO_PREVIEW_API, params=params, headers=headers, timeout=30)
+    except requests.RequestException as e:
+        print(f"uc drive preview error: {e}")
+        return None
+    if res.status_code != 200:
+        print(f"uc drive preview status {res.status_code}: {res.text[:160]}")
+        return None
+    try:
+        data = res.json()
+    except ValueError:
+        print(f"uc drive preview balas bukan JSON: {res.text[:160]}")
+        return None
+
+    if data.get("code") != 0:
+        print(f"uc drive preview gagal: code={data.get('code')} "
+              f"message={(data.get('message') or '')[:120]}")
+        return None
+
+    body = data.get("data") or {}
+    play = body.get("play_info") or {}
+    url = play.get("url")
+    if not url:
+        return None
+    return {
+        "url": url,
+        "duration": play.get("duration") or 0,
+        "size": play.get("size") or 0,
+        "width": play.get("width") or 0,
+        "height": play.get("height") or 0,
+        "full_duration": body.get("duration") or 0,
+    }
+
+
+def fetch_uc_drive_full(info):
+    """Ambil file asli lewat save -> file/download. Butuh cookie login.
+
+    Return dict {'url': ..., 'size': ...} atau None.
+    """
+    if not get_uc_cookie_file():
+        return None
+
+    session = _uc_session()
+    save_payload = {
+        "fid_list": [info["fid"]],
+        "fid_token_list": [info["fid_token"]],
+        "pwd_id": info["share_id"],
+        "stoken": info["stoken"],
+        "to_pdir_fid": "",
+    }
+    saved = _uc_post_json(session, UC_SAVE_API, save_payload, info["stoken"])
+    if not saved or saved.get("code") != 0:
+        code = (saved or {}).get("code")
+        print(f"uc drive save gagal: code={code} "
+              f"message={((saved or {}).get('message') or '')[:120]}")
+        return None
+
+    # save mengembalikan task; tunggu sebentar lalu ambil URL download
+    task_id = (saved.get("data") or {}).get("task_id")
+    if task_id:
+        for _ in range(10):
+            time.sleep(1.5)
+            task = _uc_post_json(
+                session, f"{UC_API_BASE}/1/clouddrive/task",
+                {"task_id": task_id, "retry_index": 0}, info["stoken"]
+            )
+            status = ((task or {}).get("data") or {}).get("status")
+            if status == 2:  # finish
+                break
+            if status == 3:  # fail
+                print("uc drive save task gagal")
+                return None
+
+    dl = _uc_post_json(session, UC_FILE_DOWNLOAD_API, {"fids": [info["fid"]]},
+                       info["stoken"])
+    if not dl or dl.get("code") != 0:
+        print(f"uc drive download gagal: code={(dl or {}).get('code')}")
+        return None
+
+    entries = dl.get("data") or []
+    if not entries:
+        return None
+    entry = entries[0]
+    url = entry.get("download_url") or entry.get("url")
+    if not url:
+        return None
+    return {"url": url, "size": entry.get("size") or info.get("size") or 0}
+
+
+def fetch_uc_drive_media(url):
+    """Ambil media UC Drive. Coba file asli dulu (kalau ada cookie), lalu preview.
+
+    Return dict:
+      {"type": "video", "url": ..., "is_preview": bool, ...}
+      {"error": ...}
+      None kalau gagal total
+    """
+    share_id = extract_uc_share_id(url)
+    if not share_id:
+        return None
+
+    info = fetch_uc_drive_info(share_id)
+    if not info:
+        return None
+    if info.get("error"):
+        return info
+
+    if not info.get("is_video"):
+        return {"error": "notvideo", "info": info}
+
+    # Jalur 1: file asli (butuh cookie)
+    full = fetch_uc_drive_full(info)
+    if full:
+        print(f"uc drive: file asli ({_fmt_mb(full['size'])})")
+        return {
+            "type": "video",
+            "url": full["url"],
+            "is_preview": False,
+            "info": info,
+            "size": full["size"],
+        }
+
+    # Jalur 2: preview 120 detik (tanpa login)
+    preview = fetch_uc_drive_preview(info)
+    if not preview:
+        return {"error": "fail", "info": info}
+
+    print(f"uc drive: preview {preview['duration']}s "
+          f"({_fmt_mb(preview['size'])}) dari total {preview['full_duration']}s")
+    return {
+        "type": "video",
+        "url": preview["url"],
+        "is_preview": True,
+        "info": info,
+        "size": preview["size"],
+        "preview_duration": preview["duration"],
+        "full_duration": preview["full_duration"],
+    }
+
 # ==========================================
 # HELPER WEB VIDEO (halaman post -> mp4/m3u8)
 # ==========================================
@@ -1064,8 +1371,8 @@ async def handle_web_video_message(event, status_msg, page_url, label):
 @client.on(events.NewMessage(pattern=r'^/(start|help)'))
 async def start_handler(event):
     welcome_text = (
-        "👋 **Selamat datang di TikTok, Facebook, X & Web Video Downloader Bot!**\n\n"
-        "Kirimkan link TikTok, Facebook/Reels, X/Twitter, atau halaman post video "
+        "👋 **Selamat datang di TikTok, Facebook, X, UC Drive & Web Video Downloader Bot!**\n\n"
+        "Kirimkan link TikTok, Facebook/Reels, X/Twitter, UC Drive, atau halaman post video "
         "(sangetods) ke sini, dan saya akan mengunduh serta mengirimkannya.\n\n"
         "📌 **Format yang didukung:**\n"
         "• `https://vt.tiktok.com/...`\n"
@@ -1078,6 +1385,8 @@ async def start_handler(event):
         "• `https://fb.watch/...`\n"
         "• `https://x.com/user/status/...`\n"
         "• `https://twitter.com/user/status/...`\n"
+        "• `https://uc-share.com/s/...`\n"
+        "• `https://drive.ucweb.com/s/...`\n"
         "• `https://sangetods.net/judul-post/`\n\n"
         "_Silakan tempel (paste) link-nya sekarang!_"
     )
@@ -1390,10 +1699,159 @@ async def handle_twitter_message(event, status_msg, tweet_url, tweet_id):
                     pass
 
 
+async def handle_uc_drive_message(event, status_msg, uc_url):
+    """Download video UC Drive (file asli kalau ada cookie, kalau tidak preview)."""
+    created_files = []
+    try:
+        await status_msg.edit("🔍 **Mengambil info file dari UC Drive...**")
+        data = await asyncio.to_thread(fetch_uc_drive_media, uc_url)
+
+        if not data:
+            await status_msg.edit(
+                "❌ **Gagal mengambil media dari link UC Drive tersebut.**\n"
+                "Pastikan link share masih aktif dan bisa diakses publik."
+            )
+            return
+
+        if data.get("error") == "private":
+            await status_msg.edit(
+                "🔒 **Link UC Drive ini privat / butuh passcode.**\n"
+                "Minta link share publik dari pengirimnya ya."
+            )
+            return
+
+        if data.get("error") == "notfound":
+            await status_msg.edit(
+                "❌ **Link UC Drive-nya nggak ketemu.**\n"
+                "Share-nya mungkin sudah dihapus atau link-nya salah."
+            )
+            return
+
+        if data.get("error") == "notvideo":
+            info = data.get("info") or {}
+            await status_msg.edit(
+                f"ℹ️ **File ini bukan video** ({info.get('file_name') or '?'}).\n"
+                "Bot cuma bisa mengunduh video dari UC Drive."
+            )
+            return
+
+        if data.get("error"):
+            await status_msg.edit(
+                "❌ **Gagal mengambil video dari UC Drive.**\n"
+                "Server UC Drive menolak permintaan. Coba lagi nanti."
+            )
+            return
+
+        info = data.get("info") or {}
+        is_preview = data.get("is_preview")
+        file_name = info.get("file_name") or "video.mp4"
+
+        if is_preview:
+            await status_msg.edit(
+                f"⚠️ **Cuma dapat preview {data.get('preview_duration')} detik** "
+                f"dari total {data.get('full_duration')} detik.\n"
+                "File asli butuh login UC Drive (cookie).\n"
+                "⬇ **Mendownload preview...**"
+            )
+        else:
+            await status_msg.edit(
+                f"✅ **File asli ditemukan** ({_fmt_mb(data.get('size') or 0)})\n"
+                "⬇ **Sedang mendownload...**"
+            )
+
+        safe_name = re.sub(r'[^\w\-]+', '_', os.path.splitext(file_name)[0])[:60] or "video"
+        video_path = os.path.join(TEMP_DIR, f"uc_{event.id}_{safe_name}.mp4")
+        created_files.append(video_path)
+
+        ok = await asyncio.to_thread(
+            download_binary, data["url"], video_path, "https://drive.ucweb.com/"
+        )
+        if not ok or not os.path.exists(video_path) or os.path.getsize(video_path) == 0:
+            await status_msg.edit(
+                "❌ **Gagal mendownload file dari server UC Drive.**\n"
+                "URL-nya valid tapi CDN menolak/terputus. Coba lagi nanti."
+            )
+            return
+
+        size = os.path.getsize(video_path)
+        if size > MAX_UPLOAD_MB * 1048576:
+            await status_msg.edit(
+                f"⚠️ **File terlalu besar** ({_fmt_mb(size)}).\n"
+                f"Batas upload bot: {MAX_UPLOAD_MB} MB."
+            )
+            return
+
+        await status_msg.edit(f"⬆ **Mengunggah video ke Telegram** ({_fmt_mb(size)})...")
+
+        duration, width, height = await asyncio.to_thread(get_video_metadata, video_path)
+        thumb_path = await asyncio.to_thread(generate_thumbnail, video_path)
+        if thumb_path:
+            created_files.append(thumb_path)
+
+        attributes = []
+        if duration or width or height:
+            attributes.append(DocumentAttributeVideo(
+                duration=duration,
+                w=width,
+                h=height,
+                supports_streaming=True
+            ))
+
+        caption_lines = [f"🎬 **UC Drive Video** — {file_name}"]
+        if is_preview:
+            caption_lines.append(
+                f"⚠️ **Preview {data.get('preview_duration')}s** "
+                f"dari total {data.get('full_duration')}s (bukan file penuh)"
+            )
+        if duration:
+            caption_lines.append(f"⏱ {duration} detik")
+        caption_lines.append(f"🔗 [Link UC Drive]({uc_url})")
+
+        await client.send_file(
+            event.chat_id,
+            file=video_path,
+            caption="\n".join(caption_lines),
+            thumb=thumb_path,
+            attributes=attributes,
+            reply_to=event.message.id
+        )
+        await status_msg.delete()
+
+    except FloodWaitError as e:
+        await asyncio.sleep(int(e.seconds))
+        try:
+            await status_msg.edit("⏳ **Kena limit Telegram**, coba kirim ulang link-nya.")
+        except Exception:
+            pass
+
+    except Exception as e:
+        print(f"Error handling UC Drive message: {e}")
+        try:
+            await status_msg.edit(f"❌ **Terjadi kesalahan:** {e}")
+        except Exception:
+            pass
+
+    finally:
+        for fpath in created_files:
+            if fpath and os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except Exception:
+                    pass
+
+
 @client.on(events.NewMessage)
 async def message_handler(event):
     text = event.raw_text.strip()
     if text.startswith("/"):
+        return
+
+    # Link UC Drive (uc-share.com / drive.ucweb.com)
+    uc_match = re.search(UC_URL_PATTERN, text)
+    if uc_match:
+        uc_url = uc_match.group(0).rstrip('.,)')
+        status_msg = await event.reply("⏳ **Sedang memproses link UC Drive...**")
+        await handle_uc_drive_message(event, status_msg, uc_url)
         return
 
     # Halaman web berisi video (sangetods dkk)

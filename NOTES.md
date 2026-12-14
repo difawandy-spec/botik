@@ -13,7 +13,7 @@ Terakhir diperbarui: **11 Desember 2026**
 - Env wajib: `BOT_TOKEN`, `API_ID`, `API_HASH` — dibaca lewat `_require_env()` yang
   memanggil `SystemExit` kalau kosong. **Tidak ada nilai default hardcoded.**
 - Env opsional: `PORT` (8000), `MAX_UPLOAD_MB` (1900), `FB_PROXY`,
-  `FB_COOKIE_FILE`, `FB_COOKIES_B64`.
+  `FB_COOKIE_FILE`, `FB_COOKIES_B64`, `UC_COOKIE_FILE`, `UC_COOKIES_B64`.
 - `TEMP_DIR = downloads/bot_temp` — semua file temp dihapus di blok `finally`.
 - Health check: aiohttp di `0.0.0.0:PORT`, route `/` dan `/health`.
 - Client: `TelegramClient(BASE_DIR/bot_session, API_ID, API_HASH)` lalu
@@ -30,9 +30,11 @@ Terakhir diperbarui: **11 Desember 2026**
 | Facebook | `handle_facebook_message` → 3 jalur berurutan (lihat §2) |
 | Facebook foto | `send_facebook_photos` → `fetch_facebook_photos` → `_parse_facebook_photos` |
 | X / Twitter | `fetch_twitter_media_info` → `_fetch_twitter_fx` → fallback `_fetch_twitter_vx` |
+| UC Drive | `fetch_uc_drive_media` → `fetch_uc_drive_info` → `fetch_uc_drive_full` (butuh cookie) → fallback `fetch_uc_drive_preview` |
 | Web video | `find_web_video_url` → `vid_extract` (sangetods) |
 
-`message_handler` mencocokkan regex berurutan: **Twitter → Facebook → TikTok**.
+`message_handler` mencocokkan regex berurutan: **UC Drive → web video → Twitter → Facebook → TikTok**.
+UC Drive dicek paling awal karena pola `/s/<id>`-nya pendek dan bisa tertukar dengan pola lain.
 
 ---
 
@@ -137,7 +139,51 @@ foto tersebut, tapi dibuang oleh filter ukuran.
 
 ---
 
-## 5. Log kunci saat debug
+## 5. UC Drive — alur 3 langkah
+
+Link share UC Drive (`uc-share.com/s/<id>`, `drive.ucweb.com/s/<id>`) bisa dibaca
+tanpa login, tapi API preview hanya mengirim **potongan 120 detik pertama**.
+Untuk file utuh, bot harus "save" file ke akun UC Drive sendiri lalu minta link
+download — dan itu butuh cookie sesi login.
+
+`fetch_uc_drive_media()` menjalankan urutan:
+
+1. **`fetch_uc_drive_info(share_id)`** — `POST {UC_API_BASE}/1/clouddrive/share/sharepage/v2/detail`
+   dengan body `{pwd_id, passcode:"", force:0, page:1, size:50, fetch_total:1, ...}`.
+   Hasil: metadata file + **`stoken`** + **`fid_token`** (dua token ini wajib untuk
+   langkah berikutnya).
+2. **`fetch_uc_drive_full(info)`** — hanya jalan kalau ada cookie.
+   `POST .../sharepage/save` (simpan ke drive sendiri) → poll `GET /1/clouddrive/task`
+   sampai `status: 2` → `POST /1/clouddrive/file/download` → `download_url`.
+3. **`fetch_uc_drive_preview(info)`** — fallback tanpa cookie.
+   `GET .../sharepage/video_preview?fid=&fid_token=&pwd_id=&stoken=`
+   + header `x-clouddrive-st: <stoken>` → URL MP4 potongan 120 detik.
+
+### Temuan terverifikasi (Des 2026)
+
+- **Header `X-U-Req-Res-Encoding: no` WAJIB ada.** Tanpa itu respons UC Drive
+  dienkripsi (`x-u-content-encoding: wg`) dan JSON-nya tidak bisa diparse.
+  Header ini juga dipakai web UC Drive sendiri.
+- **Error UC Drive tetap dibalas JSON**, sering dengan **HTTP 404**. Jadi
+  `_uc_post_json()` memparse body **tanpa peduli status code** —
+  **jangan** tambahkan `raise_for_status()`.
+- Kode error yang perlu dikenali:
+
+  | Respons | Arti | Return |
+  |---|---|---|
+  | `code: 41006` / pesan `"does not exist"` | link mati / share ID salah | `{"error": "notfound"}` |
+  | pesan mengandung `passcode` / `code: 41016` / `41017` | link privat | `{"error": "private"}` |
+
+- `stoken` punya masa berlaku. Kalau `save`/`file/download` gagal padahal cookie
+  masih hidup, **ambil ulang info share-nya** — jangan cache `stoken`.
+- File hasil `save` **beneran masuk ke drive akun** yang cookie-nya dipakai,
+  jadi kuota bisa penuh kalau dipakai terus.
+- Tanpa cookie, caption video diberi tanda
+  `⚠️ Preview 120s dari total 300s (bukan file penuh)` supaya user tahu.
+
+---
+
+## 6. Log kunci saat debug
 
 Cari baris-baris ini di log container:
 
@@ -152,10 +198,12 @@ Cari baris-baris ini di log container:
 | `fxtwitter notfound untuk <id>, coba vxtwitter` | **Normal** — fallback aktif |
 | `vxtwitter ok untuk <id>` | Fallback berhasil |
 | `vxtwitter status 403` | Header salah — jangan pakai UA browser |
+| `uc full gagal: ...` | File penuh gagal (cookie expired / kuota) → lanjut preview |
+| `uc preview gagal: ...` | Gagal total, tidak ada media |
 
 ---
 
-## 6. Uji cepat tanpa Telegram
+## 7. Uji cepat tanpa Telegram
 
 Butuh env dummy supaya `import bot` lolos `_require_env()`.
 
@@ -171,6 +219,14 @@ API_ID=1 API_HASH=x BOT_TOKEN=x python -c "
 import bot
 print(bot.fetch_twitter_media_info('2131302208800981400'))
 "
+
+# UC Drive
+API_ID=1 API_HASH=x BOT_TOKEN=x python -c "
+import bot
+info = bot.fetch_uc_drive_info('75a3022012de4')
+print(info)
+print(bot.fetch_uc_drive_preview(info))
+"
 ```
 
 Hasil yang diharapkan:
@@ -178,8 +234,12 @@ Hasil yang diharapkan:
 - Facebook video → `{'type': 'video', 'play': 'https://...', 'quality': 'HD'}`
 - Facebook foto → `{'type': 'photo', 'photos': ['https://scontent...']}`
 - Twitter → `{'author': ..., 'items': [{'kind': 'video', 'url': ...}]}`
+- UC Drive → `info` berisi `file_name`, `size`, `duration`, `stoken`;
+  `fetch_uc_drive_preview` → `{'url': 'https://...', 'duration': 120, ...}`
 
 Kalau `None`, cek log — biasanya IP diblok atau header berubah.
+Kalau UC Drive balas `{'error': 'notfound'}` → share ID salah/link mati;
+`{'error': 'private'}` → butuh passcode.
 
 ### URL uji yang pernah dipakai
 
@@ -189,10 +249,11 @@ Kalau `None`, cek log — biasanya IP diblok atau header berubah.
 | `facebook.com/share/1Fou8RNKWE/` | foto (kasus login wall) | ✅ setelah fix |
 | `facebook.com/share/r/1Lhqvq8Wmc/` | video reel | ✅ |
 | `x.com/Nipsado_ked4h/status/2131302208800981400` | video (kasus tombstone) | ✅ setelah fix |
+| `uc-share.com/s/75a3022012de4` | video UC Drive | ✅ (preview tanpa cookie) |
 
 ---
 
-## 7. Catatan lingkungan
+## 8. Catatan lingkungan
 
 - Dev container **tidak punya ffmpeg** → `generate_thumbnail()` return `None`.
   Ini normal: video tetap terkirim, hanya tanpa thumbnail.
@@ -204,10 +265,11 @@ Kalau `None`, cek log — biasanya IP diblok atau header berubah.
 
 ---
 
-## 8. Riwayat perbaikan
+## 9. Riwayat perbaikan
 
 | Tanggal | Masalah | Perbaikan |
 |---|---|---|
 | Des 2026 | Facebook gagal total (getmyfb 429 captcha) | Tambah jalur utama `fetch_facebook_media_direct()` — scrape HTML post langsung |
 | Des 2026 | `/share/1Fou8RNKWE/` gagal (foto) | Fix 4 bug login wall di `_fb_get_page()` / `signed_out_page()` + fallback UA bot |
 | Des 2026 | Tweet baru gagal (`tombstone` fxtwitter) | Tambah fallback `_fetch_twitter_vx()` + `VXTWITTER_HEADERS` (UA non-browser) |
+| Des 2026 | Belum ada dukungan UC Drive | Tambah `fetch_uc_drive_media()` + `handle_uc_drive_message()` (preview tanpa cookie, file penuh kalau ada `UC_COOKIES_B64`) |
