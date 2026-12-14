@@ -22,7 +22,7 @@ Bot Telegram buat ngunduh video/foto TikTok, video Facebook/Reels, media X/Twitt
 ```
 bot.py            # semua logika: parser TikTok, parser Facebook, handler Telegram, health check
 vid_extract.py    # ekstraktor halaman web video (jalur "web video" / sangetods)
-uc_cookie_helper.py  # helper normalisasi cookie UC Drive + cetak base64
+uc_cookie_helper.py  # (opsional) alat bantu normalisasi cookie UC Drive untuk lokal
 Dockerfile        # python:3.12-slim + ffmpeg + mediainfo
 requirements.txt  # requests, tqdm, pymediainfo, telethon, aiohttp, yt-dlp
 NOTES.md          # catatan teknis mendalam: arsitektur, temuan API, log debug, riwayat perbaikan
@@ -108,23 +108,35 @@ Link share UC Drive bisa dibaca tanpa login, tapi API preview cuma mengirim **po
 
 Tanpa cookie, `save` dibalas `code 15000 inner error`, jadi cookie memang wajib untuk file penuh.
 
-### Langkah setup
+### Setup di Railway (tanpa menjalankan apa pun)
+
+Bot **menormalkan domain cookie sendiri saat start**, jadi cukup paste base64 mentah hasil export:
 
 1. **Login** ke `https://drive.ucweb.com` di browser desktop.
 2. **Export cookie** pakai ekstensi "Get cookies.txt LOCALLY" → simpan sebagai `drive.ucweb.com_cookies.txt`.
-3. **Normalkan domainnya** dengan helper (penting, lihat catatan di bawah):
+3. **Base64-kan** file itu:
    ```bash
-   python uc_cookie_helper.py drive.ucweb.com_cookies.txt
+   base64 -w0 drive.ucweb.com_cookies.txt
    ```
-   Helper menghasilkan `uc_cookies.txt` + satu baris base64.
-4. **Lokal:** `uc_cookies.txt` sudah otomatis terpakai (bot mencarinya di folder ini).
-5. **Railway:** copy baris base64 dari output helper ke env var `UC_COOKIES_B64`, lalu hapus file `uc_cookies.txt` dari repo.
+   (Windows PowerShell: `[Convert]::ToBase64String([IO.File]::ReadAllBytes("drive.ucweb.com_cookies.txt"))`)
+4. **Railway → Variables** → tambah `UC_COOKIES_B64` = hasil base64 tadi (satu baris, tanpa spasi/enter).
+5. **Redeploy.** Saat start, log akan menampilkan:
+   ```
+   cookie uc drive: 2 cookie disiapkan (domain .ucweb.com)
+   ```
+   Kalau baris itu muncul, cookie sudah siap dipakai.
 
-### Kenapa perlu helper (jebakan domain cookie)
+Tidak perlu menjalankan `uc_cookie_helper.py` — itu cuma alat bantu opsional untuk lokal.
+
+### Setup lokal
+
+Taruh `drive.ucweb.com_cookies.txt` (atau `uc_cookies.txt`) di folder repo, atau set `UC_COOKIE_FILE`. Bot menormalkan domainnya otomatis dan **tidak mengubah file asli** — hasil normalisasi ditulis ke `downloads/bot_temp/`.
+
+### Kenapa domain cookie perlu dinormalkan (jebakan)
 
 Bot memanggil API di **`m-intldrive.ucweb.com`**, tapi kamu login di **`drive.ucweb.com`**. Cookie hasil export biasanya host-only atau discope ke `.drive.ucweb.com` — dan cookie seperti itu **tidak dikirim** ke `m-intldrive.ucweb.com`. Akibatnya request `save` tetap dianggap belum login.
 
-Helper melebarkan semua cookie `ucweb.com` ke `.ucweb.com` supaya ikut terkirim ke host API. Sudah diuji: header `Cookie` yang keluar ke `m-intldrive.ucweb.com` berisi cookie tersebut.
+Bot melebarkan semua cookie `ucweb.com` ke `.ucweb.com` secara otomatis. Sudah diuji: header `Cookie` yang keluar ke `m-intldrive.ucweb.com` berisi cookie tersebut.
 
 ### Kalau masih gagal
 
@@ -132,7 +144,9 @@ Cek log container:
 
 | Log | Arti |
 |---|---|
-| `uc drive save gagal: code=15000` | Cookie tidak terkirim / tidak valid → jalankan helper, cek domain |
+| `cookie uc drive: tidak ada cookie ucweb.com di file itu` | Export salah domain — pastikan sedang login di drive.ucweb.com |
+| `UC_COOKIES_B64 gagal dipakai: Incorrect padding` | Base64 terpotong / ada enter — copy ulang satu baris penuh |
+| `uc drive save gagal: code=15000` | Cookie tidak valid / sudah expired → export ulang |
 | `uc drive save gagal: code=...` (lain) | `stoken` expired → kirim ulang link-nya |
 | `uc drive save task gagal` | Kuota drive akun penuh (file hasil `save` beneran menempati ruang) |
 | `uc drive download gagal: code=...` | File sudah di-save tapi link download ditolak |

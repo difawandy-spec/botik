@@ -92,18 +92,80 @@ UC_COOKIE_FILE = os.getenv("UC_COOKIE_FILE", "").strip()
 UC_COOKIES_B64 = os.getenv("UC_COOKIES_B64", "").strip()
 
 
+def _normalize_uc_cookie_file(src, dest):
+    """Tulis ulang cookie ucweb.com dari `src` ke `dest` dengan domain .ucweb.com.
+
+    Bot memanggil API di m-intldrive.ucweb.com, sedangkan user login di
+    drive.ucweb.com. Cookie hasil export biasanya host-only (tanpa titik di
+    depan) atau discope ke .drive.ucweb.com — dua-duanya TIDAK dikirim ke host
+    API, sehingga `save` dibalas code 15000 ("inner error") dan bot cuma dapat
+    preview. Melebarkan domain ke .ucweb.com membuat cookie ikut terkirim.
+
+    Return True kalau `dest` berisi cookie yang siap dipakai.
+    """
+    try:
+        with open(src, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        print(f"cookie uc drive gagal dibaca: {e}")
+        return False
+
+    out = ["# Netscape HTTP Cookie File"]
+    kept = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        # Baris komentar biasa dilewati, tapi #HttpOnly_ itu DATA cookie.
+        if line.startswith("#") and not line.startswith("#HttpOnly_"):
+            continue
+        http_only = line.startswith("#HttpOnly_")
+        raw = line[len("#HttpOnly_"):] if http_only else line
+        parts = raw.split("\t")
+        if len(parts) != 7:
+            continue
+        if "ucweb.com" not in parts[0]:
+            continue
+        parts[0] = ".ucweb.com"
+        parts[1] = "TRUE"
+        row = "\t".join(parts)
+        out.append(f"#HttpOnly_{row}" if http_only else row)
+        kept += 1
+
+    if not kept:
+        print("cookie uc drive: tidak ada cookie ucweb.com di file itu")
+        return False
+
+    try:
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write("\n".join(out) + "\n")
+        os.chmod(dest, 0o600)
+    except OSError as e:
+        print(f"cookie uc drive gagal ditulis: {e}")
+        return False
+
+    print(f"cookie uc drive: {kept} cookie disiapkan (domain .ucweb.com)")
+    return True
+
+
 def get_uc_cookie_file():
     """Path file cookie Netscape buat ucweb.com, atau None kalau nggak ada."""
     if UC_COOKIES_B64:
+        raw_path = os.path.join(TEMP_DIR, "uc_cookies_raw.txt")
         target = os.path.join(TEMP_DIR, "uc_cookies.txt")
         if not os.path.exists(target):
             try:
-                with open(target, "wb") as f:
+                with open(raw_path, "wb") as f:
                     f.write(base64.b64decode(UC_COOKIES_B64))
-                os.chmod(target, 0o600)
+                os.chmod(raw_path, 0o600)
             except Exception as e:
                 print(f"UC_COOKIES_B64 gagal dipakai: {e}")
                 return None
+            if not _normalize_uc_cookie_file(raw_path, target):
+                return None
+            try:
+                os.remove(raw_path)
+            except OSError:
+                pass
         return target
 
     candidates = [UC_COOKIE_FILE] if UC_COOKIE_FILE else []
@@ -113,6 +175,11 @@ def get_uc_cookie_file():
     ]
     for path in candidates:
         if path and os.path.exists(path):
+            # Salin hasil normalisasi ke TEMP_DIR supaya file asli user tidak
+            # diubah dan tetap jalan walau foldernya read-only.
+            target = os.path.join(TEMP_DIR, "uc_cookies.txt")
+            if _normalize_uc_cookie_file(path, target):
+                return target
             return path
     return None
 

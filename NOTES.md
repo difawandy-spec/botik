@@ -199,18 +199,27 @@ Ini bug paling mudah kena saat setup cookie. Terverifikasi Des 2026:
 
   **`code 15000` = cookie tidak terkirim / tidak valid**, bukan masalah `stoken`.
 
-**Solusi:** `uc_cookie_helper.py` melebarkan semua cookie `ucweb.com` ke
-`.ucweb.com` + `include_sub=TRUE`. Sudah diuji — header `Cookie` yang keluar ke
+**Solusi:** `_normalize_uc_cookie_file()` di `bot.py` melebarkan semua cookie
+`ucweb.com` ke `.ucweb.com` + `include_sub=TRUE` **secara otomatis saat runtime**.
+Jadi user cukup paste base64 mentah hasil export ke `UC_COOKIES_B64` — tidak perlu
+menjalankan skrip apa pun. Sudah diuji — header `Cookie` yang keluar ke
 `m-intldrive.ucweb.com` berisi cookie tersebut.
+
+`uc_cookie_helper.py` tetap ada sebagai alat bantu opsional untuk lokal (mencetak
+base64 + menampilkan cookie apa saja yang terbawa), tapi **bukan langkah wajib**.
 
 Catatan teknis lain:
 
+- Normalisasi menulis hasilnya ke `downloads/bot_temp/uc_cookies.txt`; **file asli
+  user tidak diubah** (penting kalau foldernya read-only di container).
 - `MozillaCookieJar` **mewajibkan** baris header `# Netscape HTTP Cookie File`.
   Tanpa itu: `LoadError: does not look like a Netscape format cookies file`.
 - Baris `#HttpOnly_...` **adalah data cookie**, bukan komentar — jangan dibuang
-  saat memproses file. Helper sudah menanganinya.
+  saat memproses file. `_normalize_uc_cookie_file()` sudah menanganinya.
 - `save` tanpa cookie membalas **HTTP 500 `code 15000`**, bukan 401. Jadi jangan
   mengandalkan status code untuk mendeteksi "belum login".
+- Base64 terpotong → `binascii.Error: Incorrect padding`. Bot menangkapnya dan
+  lanjut ke preview, tidak crash.
 
 ---
 
@@ -231,10 +240,13 @@ Cari baris-baris ini di log container:
 | `vxtwitter status 403` | Header salah — jangan pakai UA browser |
 | `uc full gagal: ...` | File penuh gagal (cookie expired / kuota) → lanjut preview |
 | `uc preview gagal: ...` | Gagal total, tidak ada media |
-| `uc drive save gagal: code=15000` | **Cookie tidak terkirim** → jalankan `uc_cookie_helper.py` |
+| `uc drive save gagal: code=15000` | **Cookie tidak valid/expired** → export ulang |
 | `uc drive save gagal: code=<lain>` | `stoken` expired → kirim ulang link |
 | `uc drive save task gagal` | Kuota drive akun penuh |
 | `uc drive download gagal: code=...` | File ter-save tapi link download ditolak |
+| `cookie uc drive: N cookie disiapkan (domain .ucweb.com)` | **Normal** — normalisasi berhasil |
+| `cookie uc drive: tidak ada cookie ucweb.com di file itu` | Export salah domain |
+| `UC_COOKIES_B64 gagal dipakai: Incorrect padding` | Base64 terpotong |
 
 ---
 
