@@ -8,6 +8,10 @@ __pycache__/
 downloads/
 .git/
 .gitignore
+# kredensial jangan ikut ke image; di server pakai env var Railway
+.env
+.env.*
+!.env.example
 # cookie facebook jangan ikut ke image; di server pakai env FB_COOKIES_B64
 *cookies.txt
 fb_cookies.txt
