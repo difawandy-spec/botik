@@ -171,6 +171,7 @@ def get_uc_cookie_file():
     candidates = [UC_COOKIE_FILE] if UC_COOKIE_FILE else []
     candidates += [
         os.path.join(BASE_DIR, "uc_cookies.txt"),
+        os.path.join(BASE_DIR, "ucweb_cookies.txt"),
         os.path.join(BASE_DIR, "drive.ucweb.com_cookies.txt"),
     ]
     for path in candidates:
