@@ -1022,6 +1022,9 @@ UC_DETAIL_API = f"{UC_API_BASE}/1/clouddrive/share/sharepage/v2/detail"
 UC_VIDEO_PREVIEW_API = f"{UC_API_BASE}/1/clouddrive/share/sharepage/video_preview"
 UC_SAVE_API = f"{UC_API_BASE}/1/clouddrive/share/sharepage/save"
 UC_FILE_DOWNLOAD_API = f"{UC_API_BASE}/1/clouddrive/file/download"
+UC_PLAY_API = f"{UC_API_BASE}/1/clouddrive/file/v2/play"
+# query yang dipakai web UC Drive sendiri (fve= versi frontend, pr=UCBrowser)
+UC_PLAY_QUERY = "ve=&fve=1.8.8&pr=UCBrowser&fr=pc&cc=&sys=win32&ut=&ch=&pc="
 
 # Respons API UC Drive bisa terenkripsi (header x-u-content-encoding: wg) yang
 # dekripsinya lewat native bridge Electron — mustahil di Python. Header di bawah
@@ -1182,58 +1185,46 @@ def fetch_uc_drive_preview(info):
 
 
 def fetch_uc_drive_full(info):
-    """Ambil file asli lewat save -> file/download. Butuh cookie login.
+    """Ambil URL MP4 penuh lewat file/v2/play. Butuh cookie login.
 
-    Return dict {'url': ..., 'size': ...} atau None.
+    Respons berisi video_list (satu entri per resolusi), tiap entri punya
+    video_info.url (signed OSS URL) dan video_info.size. Pilih yang terbesar.
+
+    Return dict {'url': ..., 'size': ..., 'duration': ...} atau None.
     """
     if not get_uc_cookie_file():
         return None
 
     session = _uc_session()
-    save_payload = {
-        "fid_list": [info["fid"]],
-        "fid_token_list": [info["fid_token"]],
+    play_payload = {
+        "fid": info["fid"],
+        "fid_token": info["fid_token"],
         "pwd_id": info["share_id"],
         "stoken": info["stoken"],
-        "to_pdir_fid": "",
     }
-    saved = _uc_post_json(session, UC_SAVE_API, save_payload, info["stoken"])
-    if not saved or saved.get("code") != 0:
-        code = (saved or {}).get("code")
-        print(f"uc drive save gagal: code={code} "
-              f"message={((saved or {}).get('message') or '')[:120]}")
+    data = _uc_post_json(session, f"{UC_PLAY_API}?{UC_PLAY_QUERY}",
+                         play_payload, info["stoken"])
+    if not data or data.get("code") != 0:
+        code = (data or {}).get("code")
+        print(f"uc drive play gagal: code={code} "
+              f"message={((data or {}).get('message') or '')[:120]}")
         return None
 
-    # save mengembalikan task; tunggu sebentar lalu ambil URL download
-    task_id = (saved.get("data") or {}).get("task_id")
-    if task_id:
-        for _ in range(10):
-            time.sleep(1.5)
-            task = _uc_post_json(
-                session, f"{UC_API_BASE}/1/clouddrive/task",
-                {"task_id": task_id, "retry_index": 0}, info["stoken"]
-            )
-            status = ((task or {}).get("data") or {}).get("status")
-            if status == 2:  # finish
-                break
-            if status == 3:  # fail
-                print("uc drive save task gagal")
-                return None
-
-    dl = _uc_post_json(session, UC_FILE_DOWNLOAD_API, {"fids": [info["fid"]]},
-                       info["stoken"])
-    if not dl or dl.get("code") != 0:
-        print(f"uc drive download gagal: code={(dl or {}).get('code')}")
+    video_list = (data.get("data") or {}).get("video_list") or []
+    best = None
+    for item in video_list:
+        vinfo = item.get("video_info") or {}
+        if not vinfo.get("url"):
+            continue
+        if best is None or (vinfo.get("size") or 0) > (best.get("size") or 0):
+            best = vinfo
+    if not best:
         return None
-
-    entries = dl.get("data") or []
-    if not entries:
-        return None
-    entry = entries[0]
-    url = entry.get("download_url") or entry.get("url")
-    if not url:
-        return None
-    return {"url": url, "size": entry.get("size") or info.get("size") or 0}
+    return {
+        "url": best["url"],
+        "size": best.get("size") or info.get("size") or 0,
+        "duration": best.get("duration") or info.get("duration") or 0,
+    }
 
 
 def fetch_uc_drive_media(url):

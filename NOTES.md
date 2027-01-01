@@ -30,7 +30,7 @@ Terakhir diperbarui: **11 Desember 2026**
 | Facebook | `handle_facebook_message` → 3 jalur berurutan (lihat §2) |
 | Facebook foto | `send_facebook_photos` → `fetch_facebook_photos` → `_parse_facebook_photos` |
 | X / Twitter | `fetch_twitter_media_info` → `_fetch_twitter_fx` → fallback `_fetch_twitter_vx` |
-| UC Drive | `fetch_uc_drive_media` → `fetch_uc_drive_info` → `fetch_uc_drive_full` (butuh cookie) → fallback `fetch_uc_drive_preview` |
+| UC Drive | `fetch_uc_drive_media` → `fetch_uc_drive_info` → `fetch_uc_drive_full` (butuh cookie, lewat `file/v2/play`) → fallback `fetch_uc_drive_preview` |
 | Web video | `find_web_video_url` → `vid_extract` (sangetods) |
 
 `message_handler` mencocokkan regex berurutan: **UC Drive → web video → Twitter → Facebook → TikTok**.
@@ -139,12 +139,12 @@ foto tersebut, tapi dibuang oleh filter ukuran.
 
 ---
 
-## 5. UC Drive — alur 3 langkah
+## 5. UC Drive — file penuh lewat `file/v2/play`
 
 Link share UC Drive (`uc-share.com/s/<id>`, `drive.ucweb.com/s/<id>`) bisa dibaca
 tanpa login, tapi API preview hanya mengirim **potongan 120 detik pertama**.
-Untuk file utuh, bot harus "save" file ke akun UC Drive sendiri lalu minta link
-download — dan itu butuh cookie sesi login.
+Untuk file utuh, bot memakai endpoint **`/1/clouddrive/file/v2/play`** dengan
+cookie sesi login (endpoint ini yang dipakai web UC Drive sendiri untuk stream).
 
 `fetch_uc_drive_media()` menjalankan urutan:
 
@@ -153,11 +153,35 @@ download — dan itu butuh cookie sesi login.
    Hasil: metadata file + **`stoken`** + **`fid_token`** (dua token ini wajib untuk
    langkah berikutnya).
 2. **`fetch_uc_drive_full(info)`** — hanya jalan kalau ada cookie.
-   `POST .../sharepage/save` (simpan ke drive sendiri) → poll `GET /1/clouddrive/task`
-   sampai `status: 2` → `POST /1/clouddrive/file/download` → `download_url`.
+   `POST {UC_API_BASE}/1/clouddrive/file/v2/play?<UC_PLAY_QUERY>`
+   body `{fid, fid_token, pwd_id, stoken}` + header `x-clouddrive-st: <stoken>`.
+   Respons `data.video_list[]` → pilih `video_info.url` dengan `size` terbesar
+   (URL OSS signed, bisa di-GET langsung dengan Range).
 3. **`fetch_uc_drive_preview(info)`** — fallback tanpa cookie.
    `GET .../sharepage/video_preview?fid=&fid_token=&pwd_id=&stoken=`
    + header `x-clouddrive-st: <stoken>` → URL MP4 potongan 120 detik.
+
+### Kenapa `play`, bukan `save` → `file/download`
+
+Alur lama (`save` → poll task → `file/download`) membalas **`code=15000
+inner error`** terus-menerus meski cookie valid (user sudah login ulang &
+export ulang cookie, tetap gagal). Sementara `file/v2/play` dengan cookie yang
+sama langsung balas `code: 0` dan URL penuh. Jadi `fetch_uc_drive_full()` sekarang
+pakai `play`; `UC_SAVE_API`/`UC_FILE_DOWNLOAD_API` dibiarkan di kode tapi tidak
+dipakai di jalur utama.
+
+### Query & respons `file/v2/play` (terverifikasi Jan 2027)
+
+- `UC_PLAY_QUERY = "ve=&fve=1.8.8&pr=UCBrowser&fr=pc&cc=&sys=win32&ut=&ch=&pc="`
+  — `fve` = versi frontend UC Drive (`1.8.8`), `pr=UCBrowser`, `fr=pc`.
+- Tanpa cookie → `code: 15000` (`joinKeys key[1] cannot be null`). Dengan cookie
+  → `code: 0`, `data.video_list[]` berisi tiap resolusi; tiap entri punya
+  `video_info.url` (signed aliyuncs URL, berlaku ±3 jam), `size`, `duration`,
+  `width`, `height`.
+- URL hasil `play` bisa di-GET langsung (200/206 `video/mp4`, dukung `Range`).
+  `HEAD` bisa 403 (OSS menolak HEAD) — jangan pakai HEAD buat cek. Cukup GET.
+- `stoken` tetap punya masa berlaku: kalau `play` gagal padahal cookie hidup,
+  ambil ulang info share-nya.
 
 ### Temuan terverifikasi (Des 2026)
 
@@ -174,10 +198,10 @@ download — dan itu butuh cookie sesi login.
   | `code: 41006` / pesan `"does not exist"` | link mati / share ID salah | `{"error": "notfound"}` |
   | pesan mengandung `passcode` / `code: 41016` / `41017` | link privat | `{"error": "private"}` |
 
-- `stoken` punya masa berlaku. Kalau `save`/`file/download` gagal padahal cookie
+- `stoken` punya masa berlaku. Kalau `play`/`file/download` gagal padahal cookie
   masih hidup, **ambil ulang info share-nya** — jangan cache `stoken`.
 - File hasil `save` **beneran masuk ke drive akun** yang cookie-nya dipakai,
-  jadi kuota bisa penuh kalau dipakai terus.
+  jadi kuota bisa penuh kalau dipakai terus (karena itu jalur utama sekarang `play`).
 - Tanpa cookie, caption video diberi tanda
   `⚠️ Preview 120s dari total 300s (bukan file penuh)` supaya user tahu.
 
@@ -216,8 +240,10 @@ Catatan teknis lain:
   Tanpa itu: `LoadError: does not look like a Netscape format cookies file`.
 - Baris `#HttpOnly_...` **adalah data cookie**, bukan komentar — jangan dibuang
   saat memproses file. `_normalize_uc_cookie_file()` sudah menanganinya.
-- `save` tanpa cookie membalas **HTTP 500 `code 15000`**, bukan 401. Jadi jangan
-  mengandalkan status code untuk mendeteksi "belum login".
+- `file/v2/play` tanpa cookie membalas `code 15000` (`joinKeys ... cannot be null`).
+  Jadi jangan mengandalkan status code untuk mendeteksi "belum login".
+- `save` (alur lama) juga membalas **HTTP 500 `code 15000`** dengan cookie valid
+  sekalipun — itulah kenapa jalurnya diganti ke `file/v2/play`.
 - Base64 terpotong → `binascii.Error: Incorrect padding`. Bot menangkapnya dan
   lanjut ke preview, tidak crash.
 
@@ -238,12 +264,10 @@ Cari baris-baris ini di log container:
 | `fxtwitter notfound untuk <id>, coba vxtwitter` | **Normal** — fallback aktif |
 | `vxtwitter ok untuk <id>` | Fallback berhasil |
 | `vxtwitter status 403` | Header salah — jangan pakai UA browser |
-| `uc full gagal: ...` | File penuh gagal (cookie expired / kuota) → lanjut preview |
+| `uc drive play gagal: code=15000` | **Cookie tidak valid/expired** → export ulang |
+| `uc drive play gagal: code=<lain>` | `stoken` expired → kirim ulang link |
+| `uc full gagal: ...` | File penuh gagal → lanjut preview |
 | `uc preview gagal: ...` | Gagal total, tidak ada media |
-| `uc drive save gagal: code=15000` | **Cookie tidak valid/expired** → export ulang |
-| `uc drive save gagal: code=<lain>` | `stoken` expired → kirim ulang link |
-| `uc drive save task gagal` | Kuota drive akun penuh |
-| `uc drive download gagal: code=...` | File ter-save tapi link download ditolak |
 | `cookie uc drive: N cookie disiapkan (domain .ucweb.com)` | **Normal** — normalisasi berhasil |
 | `cookie uc drive: tidak ada cookie ucweb.com di file itu` | Export salah domain |
 | `UC_COOKIES_B64 gagal dipakai: Incorrect padding` | Base64 terpotong |

@@ -10,7 +10,7 @@ Bot Telegram buat ngunduh video/foto TikTok, video Facebook/Reels, media X/Twitt
 | Facebook | Reels, video, link share (`/share/...`, `/share/r/...`, `/share/v/...`), `fb.watch` | **Jalur 1 (utama):** scrape HTML halaman post langsung (`fetch_facebook_media_direct`) → ambil `browser_native_hd_url` / `browser_native_sd_url` dari JSON di HTML. **Jalur 2:** [getmyfb.com](https://getmyfb.com) → link `ssscdn.io`. **Jalur 3:** **yt-dlp**. Semua otomatis fallback berurutan |
 | Facebook foto | Postingan foto tunggal & carousel (`/share/p/...`) | Foto diambil langsung dari HTML postingan (og:image + semua `scontent.../t39.30808-6/`, param `ctp` dibuang biar resolusi asli). Kalau FB ngeblok IP server, fallback ke UA bot (`TelegramBot (like TwitterBot)`) yang biasanya lolos login wall — dapatnya foto pertama saja |
 | X / Twitter | Video, GIF, foto (maks 4 video / 10 foto per tweet) | `api.fxtwitter.com/status/<id>` → pilih variant MP4 bitrate tertinggi; foto dikirim album dengan `?name=orig` biar resolusi penuh. Kalau fxtwitter balas 404/tombstone, otomatis fallback ke `api.vxtwitter.com` |
-| UC Drive | Video dari link share (`uc-share.com/s/...`, `drive.ucweb.com/s/...`) | `POST /1/clouddrive/share/sharepage/v2/detail` → metadata + `stoken` + `fid_token`, lalu `video_preview` → URL MP4. **Tanpa cookie cuma dapat preview 120 detik**; dengan cookie (`UC_COOKIES_B64`) ambil file asli lewat `save` → `file/download` |
+| UC Drive | Video dari link share (`uc-share.com/s/...`, `drive.ucweb.com/s/...`) | `POST /1/clouddrive/share/sharepage/v2/detail` → metadata + `stoken` + `fid_token`, lalu `file/v2/play` → URL MP4 full (butuh cookie). **Tanpa cookie cuma dapat preview 120 detik** lewat `video_preview` |
 
 - Deteksi link otomatis dari teks pesan (boleh ada teks lain di sekitarnya).
 - Link profil Facebook diabaikan biar bot nggak nyahut di grup.
@@ -104,9 +104,9 @@ Tanpa cookie bot tetap jalan: foto biasanya cuma dapat yang pertama (via UA bot)
 
 ## Cookie UC Drive (opsional — buat file penuh)
 
-Link share UC Drive bisa dibaca tanpa login, tapi API preview cuma mengirim **potongan 120 detik pertama**. Untuk dapat file utuh, bot harus "save" file ke akun UC Drive sendiri lalu minta link download — dan itu butuh cookie sesi login.
+Link share UC Drive bisa dibaca tanpa login, tapi API preview cuma mengirim **potongan 120 detik pertama**. Untuk dapat file utuh, bot memanggil endpoint `file/v2/play` (yang dipakai web UC Drive sendiri) — dan itu butuh cookie sesi login.
 
-Tanpa cookie, `save` dibalas `code 15000 inner error`, jadi cookie memang wajib untuk file penuh.
+Tanpa cookie, `file/v2/play` dibalas `code 15000`, jadi cookie memang wajib untuk file penuh.
 
 ### Setup di Railway (tanpa menjalankan apa pun)
 
@@ -212,7 +212,7 @@ Log: `fxtwitter notfound untuk <id>, coba vxtwitter` lalu `vxtwitter ok untuk <i
 `fetch_uc_drive_media()` menjalankan urutan:
 
 1. **`fetch_uc_drive_info()`** — `POST https://m-intldrive.ucweb.com/1/clouddrive/share/sharepage/v2/detail` dengan body `{pwd_id, passcode:"", force:0, page:1, size:50, ...}`. Hasilnya metadata file + **`stoken`** + **`fid_token`** (dua token ini wajib untuk langkah berikutnya).
-2. **`fetch_uc_drive_full()`** — hanya jalan kalau ada cookie. `POST .../sharepage/save` (simpan ke drive sendiri) → poll `GET /1/clouddrive/task` sampai `status: 2` → `POST /1/clouddrive/file/download` → `download_url`.
+2. **`fetch_uc_drive_full()`** — hanya jalan kalau ada cookie. `POST /1/clouddrive/file/v2/play?fve=1.8.8&pr=UCBrowser&fr=pc&...` dengan body `{fid, fid_token, pwd_id, stoken}` + header `x-clouddrive-st: <stoken>` → pilih `video_info.url` dengan `size` terbesar.
 3. **`fetch_uc_drive_preview()`** — fallback tanpa cookie. `GET .../sharepage/video_preview?fid=&fid_token=&pwd_id=&stoken=` + header `x-clouddrive-st: <stoken>` → URL MP4 potongan 120 detik.
 
 Jebakan penting:
@@ -220,8 +220,8 @@ Jebakan penting:
 - **Header `X-U-Req-Res-Encoding: no` wajib ada.** Tanpa itu respons UC Drive dienkripsi (`x-u-content-encoding: wg`) dan JSON-nya tidak bisa diparse. Header ini juga dipakai web UC Drive sendiri.
 - **Error UC Drive tetap dibalas JSON**, sering dengan HTTP 404. Jadi `_uc_post_json()` memparse body **tanpa peduli status code** — jangan tambahkan `raise_for_status()`.
 - Kode error yang perlu dikenali: `41006` / pesan `"does not exist"` → link mati (`{"error":"notfound"}`); pesan mengandung `passcode` atau kode `41016`/`41017` → link privat (`{"error":"private"}`).
-- `stoken` punya masa berlaku. Kalau `save`/`file/download` gagal padahal cookie masih hidup, ambil ulang info share-nya (jangan cache `stoken`).
-- File hasil `save` **beneran masuk ke drive akun** yang cookie-nya dipakai, jadi kuota bisa penuh kalau dipakai terus.
+- `stoken` punya masa berlaku. Kalau `play` gagal padahal cookie masih hidup, ambil ulang info share-nya (jangan cache `stoken`).
+- Alur lama `save` → `file/download` selalu balas `code 15000 inner error` meski cookie valid, jadi diganti ke `file/v2/play`.
 
 Log: `uc full gagal: ...` (lanjut ke preview), `uc preview gagal: ...` (gagal total).
 
