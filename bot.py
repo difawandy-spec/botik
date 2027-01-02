@@ -8,6 +8,10 @@ import asyncio
 import hashlib
 import subprocess
 import requests
+try:
+    from curl_cffi import requests as creq
+except ImportError:  # Instagram butuh TLS fingerprint browser; tanpa ini IG dilewati
+    creq = None
 from http.cookiejar import MozillaCookieJar
 
 try:
@@ -79,6 +83,36 @@ def get_facebook_cookie_file():
     candidates += [
         os.path.join(BASE_DIR, "fb_cookies.txt"),
         os.path.join(BASE_DIR, "www.facebook.com_cookies.txt"),
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
+# Cookie Instagram (opsional). IG tanpa cookie ngeblok hampir semua akses
+# datacenter IP; dengan cookie sessionid scraping GraphQL lebih lancar.
+IG_COOKIE_FILE = os.getenv("IG_COOKIE_FILE", "").strip()
+IG_COOKIES_B64 = os.getenv("IG_COOKIES_B64", "").strip()
+
+
+def get_instagram_cookie_file():
+    """Path file cookie Netscape buat instagram.com, atau None kalau nggak ada."""
+    if IG_COOKIES_B64:
+        target = os.path.join(TEMP_DIR, "ig_cookies.txt")
+        if not os.path.exists(target):
+            try:
+                with open(target, "wb") as f:
+                    f.write(base64.b64decode(IG_COOKIES_B64))
+                os.chmod(target, 0o600)
+            except Exception as e:
+                print(f"IG_COOKIES_B64 gagal dipakai: {e}")
+                return None
+        return target
+
+    candidates = [IG_COOKIE_FILE] if IG_COOKIE_FILE else []
+    candidates += [
+        os.path.join(BASE_DIR, "ig_cookies.txt"),
     ]
     for path in candidates:
         if path and os.path.exists(path):
@@ -1012,6 +1046,226 @@ def fetch_twitter_media_info(tweet_id):
 
 
 # ==========================================
+# ==========================================
+# HELPER INSTAGRAM (graphql + curl_cffi impersonate chrome)
+# ==========================================
+IG_SHORTCODE_PATTERN = r'https?://(?:www\.|mobile\.|m\.)?instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)'
+IG_URL_PATTERN = r'https?://(?:www\.|mobile\.|m\.)?instagram\.com/(?:p|reel|tv)/[A-Za-z0-9_-]+/\S*'
+IG_LSD_DOC_ID = "27130156389949648"
+IG_ENCODING_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
+
+def _ig_shortcode_to_pk(sc):
+    n = 0
+    for ch in sc:
+        n = n * 64 + IG_ENCODING_CHARS.index(ch)
+    return n
+
+def _ig_extract_shortcode(url):
+    m = re.search(r'/(?:p|reel|tv)/([A-Za-z0-9_-]+)', url or '')
+    return m.group(1) if m else None
+
+def _ig_best_image(candidates):
+    if not isinstance(candidates, list) or not candidates:
+        return None
+    best = max(candidates, key=lambda c: (c.get('width') or 0, c.get('height') or 0))
+    u = best.get('url')
+    return u if isinstance(u, str) else None
+
+def fetch_instagram_media_info(url):
+    """Ambil media IG lewat GraphQL. Return dict {'type': 'video'/'photo', ...} atau None."""
+    if creq is None:
+        print("curl_cffi nggak terpasang, IG dilewati")
+        return None
+    sc = _ig_extract_shortcode(url)
+    if not sc:
+        return None
+
+    session = creq.Session(impersonate="chrome")
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept": "*/*",
+        "X-IG-App-ID": "936619743392459",
+        "X-ASBD-ID": "359341",
+        "X-IG-WWW-Claim": "0",
+        "Origin": "https://www.instagram.com",
+        "Referer": "https://www.instagram.com/",
+    })
+    cookie_file = get_instagram_cookie_file()
+    if cookie_file:
+        try:
+            jar = MozillaCookieJar(cookie_file)
+            jar.load(ignore_discard=True, ignore_expires=True)
+            for c in jar:
+                session.cookies.set(c.name, c.value, domain=c.domain)
+        except Exception as e:
+            print(f"cookie ig gagal dimuat: {e}")
+
+    try:
+        r = session.get("https://www.instagram.com/", timeout=25)
+    except Exception as e:
+        print(f"ig homepage error: {e}")
+        return None
+    m = re.search(r'\["LSD",\[\],\{"token":"([^"]+)"', r.text or '')
+    lsd = m.group(1) if m else ""
+    csrf = session.cookies.get("csrftoken", "") or ""
+
+    try:
+        r2 = session.post(
+            "https://www.instagram.com/api/graphql",
+            data={
+                "lsd": lsd,
+                "fb_api_caller_class": "RelayModern",
+                "fb_api_req_friendly_name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+                "server_timestamps": "true",
+                "variables": json.dumps({"media_id": str(_ig_shortcode_to_pk(sc))}, separators=(",", ":")),
+                "doc_id": IG_LSD_DOC_ID,
+            },
+            headers={
+                "X-FB-Friendly-Name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+                "X-CSRFToken": csrf,
+                "X-FB-LSD": lsd,
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": f"https://www.instagram.com/p/{sc}/",
+            },
+            timeout=25,
+        )
+    except Exception as e:
+        print(f"ig graphql error: {e}")
+        return None
+
+    try:
+        payload = r2.json()
+    except ValueError:
+        print(f"ig graphql bukan JSON: {r2.text[:160]}")
+        return None
+
+    med = (payload.get("data") or {}).get("xig_polaris_media") or {}
+    med = med.get("if_not_gated_logged_out") or med
+    if not isinstance(med, dict) or not med:
+        print("ig graphql: media nggak ketemu (mungkin privat/login)")
+        return None
+
+    media_type = med.get("media_type")
+    caption = med.get("caption")
+    if isinstance(caption, dict):
+        caption = caption.get("text")
+    caption = (caption or "").strip()
+
+    # Carousel
+    carousel = med.get("carousel_media")
+    if isinstance(carousel, list) and carousel:
+        photos = []
+        videos = []
+        for item in carousel:
+            if not isinstance(item, dict):
+                continue
+            if item.get("media_type") == 2 and item.get("video_versions"):
+                vv = item["video_versions"]
+                best = max(vv, key=lambda v: int(v.get("width") or 0) * int(v.get("height") or 0))
+                if isinstance(best.get("url"), str):
+                    videos.append(best["url"])
+            else:
+                u = _ig_best_image((item.get("image_versions2") or {}).get("candidates"))
+                if u:
+                    photos.append(u)
+        if videos and not photos:
+            return {"id": sc, "type": "video", "play": videos[0], "videos": videos, "caption": caption}
+        if photos:
+            return {"id": sc, "type": "photo", "photos": photos, "caption": caption}
+        return None
+
+    # Single video
+    if media_type == 2 and med.get("video_versions"):
+        vv = med["video_versions"]
+        best = max(vv, key=lambda v: int(v.get("width") or 0) * int(v.get("height") or 0))
+        if isinstance(best.get("url"), str):
+            return {"id": sc, "type": "video", "play": best["url"], "caption": caption}
+
+    # Single photo
+    u = _ig_best_image((med.get("image_versions2") or {}).get("candidates"))
+    if u:
+        return {"id": sc, "type": "photo", "photos": [u], "caption": caption}
+
+    return None
+
+
+async def handle_instagram_message(event, status_msg, ig_url):
+    created_files = []
+    try:
+        data = await asyncio.to_thread(fetch_instagram_media_info, ig_url)
+        if not data:
+            await status_msg.edit(
+                "❌ **Gagal mengambil media dari link Instagram.**\n"
+                "Pastikan postingan publik dan cookie IG (IG_COOKIES_B64) valid kalau IP datacenter."
+            )
+            return
+
+        media_id = data.get("id", "media")
+        caption = data.get("caption") or ""
+        base_caption = f"📸 **Instagram** (ID: `{media_id}`)\n🔗 [Link Instagram]({ig_url})"
+
+        # VIDEO
+        if data.get("type") == "video" and data.get("play"):
+            await status_msg.edit("⬇ **Sedang mendownload video...**")
+            video_path = os.path.join(TEMP_DIR, f"{media_id}_{event.id}.mp4")
+            created_files.append(video_path)
+            ok = await asyncio.to_thread(download_binary, data["play"], video_path, "https://www.instagram.com/")
+            if not ok or not os.path.exists(video_path) or os.path.getsize(video_path) == 0:
+                await status_msg.edit("❌ **Gagal mendownload file video dari server.**")
+                return
+            await status_msg.edit("⬆ **Sedang mengunggah video ke Telegram...**")
+            duration, width, height = await asyncio.to_thread(get_video_metadata, video_path)
+            thumb_path = await asyncio.to_thread(generate_thumbnail, video_path)
+            if thumb_path:
+                created_files.append(thumb_path)
+            attributes = []
+            if duration or width or height:
+                attributes.append(DocumentAttributeVideo(duration=duration, w=width, h=height, supports_streaming=True))
+            await client.send_file(
+                event.chat_id, file=video_path,
+                caption=(caption + "\n\n" + base_caption) if caption else base_caption,
+                thumb=thumb_path, attributes=attributes, reply_to=event.message.id,
+            )
+            await status_msg.delete()
+            return
+
+        # FOTO / CAROUSEL
+        photos = data.get("photos") or []
+        if not photos:
+            await status_msg.edit("❌ **Format media Instagram tidak dikenali.**")
+            return
+        await status_msg.edit(f"⬇ **Sedang mendownload {len(photos)} foto...**")
+        img_paths = []
+        for idx, purl in enumerate(photos, start=1):
+            img_path = os.path.join(TEMP_DIR, f"{media_id}_{event.id}_{idx}.jpg")
+            created_files.append(img_path)
+            ok = await asyncio.to_thread(download_binary, purl, img_path, "https://www.instagram.com/")
+            if ok and os.path.exists(img_path) and os.path.getsize(img_path) > 0:
+                img_paths.append(img_path)
+        if not img_paths:
+            await status_msg.edit("❌ **Gagal mendownload gambar-gambar postingan.**")
+            return
+        await status_msg.edit(f"⬆ **Mengunggah {len(img_paths)} foto ke Telegram...**")
+        await client.send_file(
+            event.chat_id, file=img_paths,
+            caption=(caption + "\n\n" + base_caption) if caption else base_caption,
+            reply_to=event.message.id,
+        )
+        await status_msg.delete()
+    except Exception as e:
+        print(f"Error handling instagram: {e}")
+        try:
+            await status_msg.edit(f"❌ **Terjadi kesalahan:** {e}")
+        except Exception:
+            pass
+    finally:
+        for fpath in created_files:
+            if os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except Exception:
+                    pass
+
 # HELPER UC DRIVE (uc-share.com / drive.ucweb.com)
 # ==========================================
 # Alur web UC Drive: share -> save ke akun sendiri -> file/download.
@@ -1939,6 +2193,14 @@ async def message_handler(event):
             status_msg = await event.reply("⏳ **Sedang memproses link Facebook...**")
             await handle_facebook_message(event, status_msg, fb_url)
             return
+
+    # Link Instagram (p/reel/tv)
+    ig_match = re.search(IG_URL_PATTERN, text)
+    if ig_match:
+        ig_url = ig_match.group(0).rstrip('.,)')
+        status_msg = await event.reply("⏳ **Sedang memproses link Instagram...**")
+        await handle_instagram_message(event, status_msg, ig_url)
+        return
 
     # Cari URL TikTok di dalam pesan
     pattern = r'https?://(?:(?:[a-zA-Z0-9_-]+\.)?tiktok\.com)/\S+'

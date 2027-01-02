@@ -44,8 +44,27 @@ NOTES.md          # catatan teknis mendalam: arsitektur, temuan API, log debug, 
 | `FB_COOKIES_B64` | tidak | isi file cookie yang di-base64 (dipakai kalau deploy di server, misal Railway) |
 | `UC_COOKIE_FILE` | tidak | path cookie Netscape untuk ucweb.com |
 | `UC_COOKIES_B64` | tidak | isi file cookie UC Drive yang di-base64 (untuk server) |
+| `IG_COOKIE_FILE` | tidak | path cookie Netscape untuk instagram.com |
+| `IG_COOKIES_B64` | tidak | isi file cookie Instagram yang di-base64 (untuk server) |
 
 Jangan commit nilai aslinya. Kalau jalan di Koyeb, isi lewat tab **Environment**.
+
+### Nama variabel di Railway — ringkas
+
+| Platform | Nama variabel di Railway |
+|---|---|
+| Facebook | `FB_COOKIES_B64` |
+| UC Drive | `UC_COOKIES_B64` |
+| Instagram | `IG_COOKIES_B64` |
+
+Semua isinya **base64 satu baris** (tanpa enter) dari file cookie Netscape masing-masing.
+Cara bikin isinya:
+
+```bash
+base64 -w0 ig_cookies.txt   # output-nya copy semua, paste ke Railway Variables
+```
+
+Di Railway: Project → **Variables** → New Variable → nama `IG_COOKIES_B64`, value = hasil base64 tadi → Deploy ulang.
 
 ## Jalanin lokal
 

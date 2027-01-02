@@ -4,3 +4,4 @@ pymediainfo
 telethon
 aiohttp
 yt-dlp
+curl_cffi
