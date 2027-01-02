@@ -102,8 +102,13 @@ def get_instagram_cookie_file():
         target = os.path.join(TEMP_DIR, "ig_cookies.txt")
         if not os.path.exists(target):
             try:
+                decoded = base64.b64decode(IG_COOKIES_B64)
+                # MozillaCookieJar wajib baris header Netscape; hasil export kadang
+                # tidak punya header itu, jadi tambahkan sendiri kalau nggak ada.
+                if not decoded.lstrip().startswith(b"#"):
+                    decoded = b"# Netscape HTTP Cookie File\n" + decoded
                 with open(target, "wb") as f:
-                    f.write(base64.b64decode(IG_COOKIES_B64))
+                    f.write(decoded)
                 os.chmod(target, 0o600)
             except Exception as e:
                 print(f"IG_COOKIES_B64 gagal dipakai: {e}")
